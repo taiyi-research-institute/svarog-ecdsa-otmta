@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::hash::FramedHash;
+use crate::secure_messenger::{SecureMessenger, SessionProtocol};
 
 use curve_abstract::{TrCurve, TrMessenger, TrPoint, TrScalar};
 use erreur::*;
@@ -48,7 +49,7 @@ pub async fn keygen(
         "InvalidArgument",
         "keygen: party not in players"
     );
-    let ch = crate::secure_messenger::SecureMessenger::establish(ch, &sid, &players, i)
+    let ch = SecureMessenger::establish(ch, &sid, &players, i, SessionProtocol::KeyManagement)
         .await
         .catch("SecureChannelFailed", "keygen")?;
     let ui_scalar = match ui {
@@ -245,144 +246,234 @@ pub(crate) async fn keygen_inner(
     Ok(keystore)
 }
 
-/// 每次签名前为实际签名方生成新鲜 OT/PPRF 物料与 pairwise seeds。
-/// 两轮消息；输出仅存于本次调用，不写回 keystore。
+/// 为单笔签名初始化两轮 OT。
 pub(crate) async fn ot_setup(
     ch: &mut impl TrMessenger,
     sid: &str,
     i: usize,
     others: &[usize],
 ) -> Resultat<KeygenAux> {
-    // [OT Setup Round 1] Endemic OT. 它是安全假设更弱的 Base OT, 对 SoftSpoken 够用了.
-    // 详见结构体的注释, 以及笔记 00 ~ 03.
-
-    let mut my_ot_receivers: HashMap<usize, EndemicOTRound1> = HashMap::new();
-    let mut my_ot_msg1s: HashMap<usize, EndemicOTMsg1> = HashMap::new();
-    let mut others_ot_msg1: HashMap<usize, EndemicOTMsg1> = HashMap::new();
-
-    for &j in others {
-        let mut msg1 = EndemicOTMsg1::default();
-        let pair_sid = format!("{sid}/base-ot/s={j}/r={i}");
-        let receiver = endemic_ot::round1(&pair_sid, &mut msg1);
-        my_ot_receivers.insert(j, receiver);
-        my_ot_msg1s.insert(j, msg1);
-        others_ot_msg1.insert(j, EndemicOTMsg1::default());
-    }
-
-    for &j in others {
-        ch.register_send(&my_ot_msg1s[&j], sid, "ot-setup/r1/ot_msg1", i, j, 0);
-        let slot = others_ot_msg1.get_mut(&j).unwrap();
-        ch.register_recv(slot, sid, "ot-setup/r1/ot_msg1", j, i, 0);
+    let mut peers: Vec<_> = others
+        .iter()
+        .map(|&j| PeerSetup::start(sid, i, j))
+        .collect();
+    for peer in &mut peers {
+        let j = peer.id;
+        ch.register_send(&peer.local_first, sid, "ot-setup/r1/ot_msg1", i, j, 0);
+        ch.register_recv(&mut peer.peer_first, sid, "ot-setup/r1/ot_msg1", j, i, 0);
     }
     ch.exchange()
         .await
         .catch("FailedToExchangeMpcMessages", "At OT setup Round 1")?;
+    complete_ot_setups(ch, i, vec![(sid, peers)])
+        .await?
+        .pop()
+        .ifnone("MissingOTSetup", "missing single signing setup")
+}
 
-    // [OT Setup Round 2] PPRF.
+#[derive(Default)]
+struct SetupReply {
+    ot: EndemicOTMsg2,
+    pprf: PPRFOutput,
+}
 
-    let mut others_ot_msg2: HashMap<usize, EndemicOTMsg2> = HashMap::new();
-    let mut others_pprf_output: HashMap<usize, PPRFOutput> = HashMap::new();
-    let mut as_pprf_sender: HashMap<usize, PPRFSenderOTSeed> = HashMap::new();
+struct PeerSetup {
+    id: usize,
+    receiver: EndemicOTRound1,
+    local_first: EndemicOTMsg1,
+    peer_first: EndemicOTMsg1,
+    local_reply: SetupReply,
+    peer_reply: SetupReply,
+    sender_seed: PPRFSenderOTSeed,
+    pairwise_seed: [u8; 32],
+}
 
-    let mut sent_seeds: HashMap<usize, [u8; 32]> = HashMap::new();
-    let mut recv_seeds: HashMap<usize, [u8; 32]> = HashMap::new();
-    for &j in others {
-        if j > i {
-            let mut buf = [0u8; 32];
-            let mut h = FramedHash::new(32).unwrap();
-            h.update(b"keygen/seed_i_j");
-            h.update(&Scalar::new_rand().to_bytes());
-            h.finalize_variable(&mut buf).unwrap();
-            sent_seeds.insert(j, buf);
-        } else {
-            recv_seeds.insert(j, [0u8; 32]);
+impl PeerSetup {
+    fn start(sid: &str, i: usize, j: usize) -> Self {
+        let mut local_first = EndemicOTMsg1::default();
+        let receiver = endemic_ot::round1(&format!("{sid}/base-ot/s={j}/r={i}"), &mut local_first);
+        Self {
+            id: j,
+            receiver,
+            local_first,
+            peer_first: EndemicOTMsg1::default(),
+            local_reply: SetupReply::default(),
+            peer_reply: SetupReply::default(),
+            sender_seed: PPRFSenderOTSeed::default(),
+            pairwise_seed: [0; 32],
         }
     }
 
-    for &j in others {
-        let mut msg2_i_to_j = EndemicOTMsg2::default();
+    fn prepare_reply(&mut self, sid: &str, i: usize) -> Resultat<()> {
+        let j = self.id;
         let base_sid = format!("{sid}/base-ot/s={i}/r={j}");
-        let sender_out = endemic_ot::round2(&base_sid, &others_ot_msg1[&j], &mut msg2_i_to_j)
-            .catch(
-                "OTSenderFailed",
-                format!("At OT setup Round 2, i={} as sender to j={}", i, j),
-            )?;
-
-        // 把 base OT 拉伸为 all-but-one PPRF 种子.
-        let pair_sid = format!("{sid}/pprf/s={i}/r={j}");
-        let mut pprf_out = PPRFOutput::default();
-        let mut sender_seed = PPRFSenderOTSeed::default();
-        pprf_build_and_prove(&pair_sid, &sender_out, &mut sender_seed, &mut pprf_out);
-        sender_seed.setup_digest =
-            ot_setup_digest(sid, i, j, &others_ot_msg1[&j], &msg2_i_to_j, &pprf_out);
-        as_pprf_sender.insert(j, sender_seed);
-
-        ch.register_send(&msg2_i_to_j, sid, "ot-setup/r2/ot_msg2", i, j, 0);
-        ch.register_send(&pprf_out, sid, "ot-setup/r2/pprf", i, j, 0);
-        if j > i {
-            ch.register_send(&sent_seeds[&j], sid, "ot-setup/r2/seed", i, j, 0);
+        let reply = &mut self.local_reply;
+        let sender_out = endemic_ot::round2(&base_sid, &self.peer_first, &mut reply.ot)
+            .catch("OTSenderFailed", format!("OT setup from {i} to {j}"))?;
+        let pprf_sid = format!("{sid}/pprf/s={i}/r={j}");
+        pprf_build_and_prove(
+            &pprf_sid,
+            &sender_out,
+            &mut self.sender_seed,
+            &mut reply.pprf,
+        );
+        self.sender_seed.setup_digest =
+            ot_setup_digest(sid, i, j, &self.peer_first, &reply.ot, &reply.pprf);
+        if i < j {
+            fill_random(&mut self.pairwise_seed);
         }
-        others_ot_msg2.insert(j, EndemicOTMsg2::default());
-        others_pprf_output.insert(j, PPRFOutput::default());
+        Ok(())
     }
-    for &j in others {
-        let slot = others_ot_msg2.get_mut(&j).unwrap();
-        ch.register_recv(slot, sid, "ot-setup/r2/ot_msg2", j, i, 0);
-        let slot = others_pprf_output.get_mut(&j).unwrap();
-        ch.register_recv(slot, sid, "ot-setup/r2/pprf", j, i, 0);
-        if j < i {
-            let slot = recv_seeds.get_mut(&j).unwrap();
-            ch.register_recv(slot, sid, "ot-setup/r2/seed", j, i, 0);
+
+    fn finish(self, sid: &str, i: usize, aux: &mut KeygenAux) -> Resultat<()> {
+        let j = self.id;
+        let reply = self.peer_reply;
+        let receiver_out = endemic_ot::round3(self.receiver, &reply.ot)
+            .catch("OTReceiverFailed", format!("OT setup from {j} to {i}"))?;
+        let pprf_sid = format!("{sid}/pprf/s={j}/r={i}");
+        let mut receiver_seed = PPRFReceiverOTSeed::default();
+        pprf_eval_and_verify(&pprf_sid, &receiver_out, &reply.pprf, &mut receiver_seed)
+            .catch("PPRFEvalFailed", format!("OT setup from {j} to {i}"))?;
+        receiver_seed.setup_digest =
+            ot_setup_digest(sid, j, i, &self.local_first, &reply.ot, &reply.pprf);
+        aux.pprf_seeds.as_sender.insert(j, self.sender_seed);
+        aux.pprf_seeds.as_receiver.insert(j, receiver_seed);
+        if i < j {
+            aux.seeds.sent.insert(j, self.pairwise_seed);
+        } else {
+            aux.seeds.rec.insert(j, self.pairwise_seed);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct BatchSetupStart {
+    sessions_digest: [u8; 32],
+    messages: Vec<EndemicOTMsg1>,
+}
+
+/// 每个 sid 对应一笔签名，从 Base OT 开始独立采样。首轮走整批共用的路由，
+/// 待参与方确认数量和次序一致，才使用各项的独立路由。
+pub(crate) async fn ot_setup_many(
+    ch: &mut impl TrMessenger,
+    route: &str,
+    sids: &[String],
+    i: usize,
+    others: &[usize],
+) -> Resultat<Vec<KeygenAux>> {
+    assert_throw!(
+        !sids.is_empty() && sids.iter().collect::<HashSet<_>>().len() == sids.len(),
+        "InvalidOTSessions",
+        "expected distinct signing setup sessions"
+    );
+    let mut h = FramedHash::new(32).unwrap();
+    h.update(b"ot/setup/batch-sessions/v1");
+    h.update(&(sids.len() as u64).to_be_bytes());
+    for sid in sids {
+        h.update(sid.as_bytes());
+    }
+    let mut sessions_digest = [0; 32];
+    h.finalize_variable(&mut sessions_digest).unwrap();
+
+    let mut sessions: Vec<(&str, Vec<PeerSetup>)> = sids
+        .iter()
+        .map(|sid| {
+            let peers = others
+                .iter()
+                .map(|&j| PeerSetup::start(sid, i, j))
+                .collect();
+            (sid.as_str(), peers)
+        })
+        .collect();
+    // 在注册接收地址之前分配好每个槽位，直到 exchange 返回才移动消息。
+    let mut packets: Vec<_> = (0..others.len())
+        .map(|idx| {
+            let messages = sessions
+                .iter_mut()
+                .map(|(_, peers)| std::mem::take(&mut peers[idx].local_first))
+                .collect();
+            (
+                BatchSetupStart {
+                    sessions_digest,
+                    messages,
+                },
+                BatchSetupStart::default(),
+            )
+        })
+        .collect();
+    for (&j, (sent, received)) in others.iter().zip(&mut packets) {
+        ch.register_send(sent, route, "ot-setup/batch/r1", i, j, 0);
+        ch.register_recv(received, route, "ot-setup/batch/r1", j, i, 0);
+    }
+    ch.exchange()
+        .await
+        .catch("FailedToExchangeMpcMessages", "At batch OT setup Round 1")?;
+    for (idx, (sent, received)) in packets.into_iter().enumerate() {
+        assert_throw!(
+            received.sessions_digest == sessions_digest
+                && received.messages.len() == sessions.len(),
+            "OTSetupBatchMismatch",
+            "OT setup sessions differ between signers"
+        );
+        for ((_, peers), (local_first, peer_first)) in sessions
+            .iter_mut()
+            .zip(sent.messages.into_iter().zip(received.messages))
+        {
+            peers[idx].local_first = local_first;
+            peers[idx].peer_first = peer_first;
+        }
+    }
+    complete_ot_setups(ch, i, sessions).await
+}
+
+async fn complete_ot_setups(
+    ch: &mut impl TrMessenger,
+    i: usize,
+    mut sessions: Vec<(&str, Vec<PeerSetup>)>,
+) -> Resultat<Vec<KeygenAux>> {
+    for (sid, peers) in &mut sessions {
+        for peer in peers {
+            peer.prepare_reply(sid, i)?;
+        }
+    }
+    for (sid, peers) in &mut sessions {
+        for peer in peers {
+            let j = peer.id;
+            ch.register_send(&peer.local_reply.ot, sid, "ot-setup/r2/ot_msg2", i, j, 0);
+            ch.register_send(&peer.local_reply.pprf, sid, "ot-setup/r2/pprf", i, j, 0);
+            ch.register_recv(&mut peer.peer_reply.ot, sid, "ot-setup/r2/ot_msg2", j, i, 0);
+            ch.register_recv(&mut peer.peer_reply.pprf, sid, "ot-setup/r2/pprf", j, i, 0);
+            if i < j {
+                ch.register_send(&peer.pairwise_seed, sid, "ot-setup/r2/seed", i, j, 0);
+            } else {
+                ch.register_recv(&mut peer.pairwise_seed, sid, "ot-setup/r2/seed", j, i, 0);
+            }
         }
     }
     ch.exchange()
         .await
         .catch("FailedToExchangeMpcMessages", "At OT setup Round 2")?;
 
-    // 本地: 处理收到的 Msg2 得 ReceiverOutput, 再 eval PPRF.
-
-    let mut as_pprf_receiver: HashMap<usize, PPRFReceiverOTSeed> = HashMap::new();
-    for (j, receiver) in my_ot_receivers {
-        let recv_out = endemic_ot::round3(receiver, &others_ot_msg2[&j]).catch(
-            "OTReceiverFailed",
-            format!("At OT setup local OT, i={} as receiver from j={}", i, j),
-        )?;
-
-        let pair_sid = format!("{sid}/pprf/s={j}/r={i}");
-        let mut receiver_seed = PPRFReceiverOTSeed::default();
-        pprf_eval_and_verify(
-            &pair_sid,
-            &recv_out,
-            &others_pprf_output[&j],
-            &mut receiver_seed,
-        )
-        .catch(
-            "PPRFEvalFailed",
-            format!("At OT setup local PPRF, i={} from j={}", i, j),
-        )?;
-        receiver_seed.setup_digest = ot_setup_digest(
-            sid,
-            j,
-            i,
-            &my_ot_msg1s[&j],
-            &others_ot_msg2[&j],
-            &others_pprf_output[&j],
-        );
-        as_pprf_receiver.insert(j, receiver_seed);
+    let mut outputs = Vec::with_capacity(sessions.len());
+    for (sid, peers) in sessions {
+        let mut aux = KeygenAux {
+            keygen_sid: sid.to_owned(),
+            pprf_seeds: PPRFSeeds {
+                as_sender: HashMap::new(),
+                as_receiver: HashMap::new(),
+            },
+            seeds: PairwiseSeeds {
+                sent: HashMap::new(),
+                rec: HashMap::new(),
+            },
+        };
+        for peer in peers {
+            peer.finish(sid, i, &mut aux)?;
+        }
+        outputs.push(aux);
     }
-
-    let keygen_aux = KeygenAux {
-        keygen_sid: sid.to_owned(),
-        pprf_seeds: PPRFSeeds {
-            as_receiver: as_pprf_receiver,
-            as_sender: as_pprf_sender,
-        },
-        seeds: PairwiseSeeds {
-            sent: sent_seeds,
-            rec: recv_seeds,
-        },
-    };
-    Ok(keygen_aux)
+    Ok(outputs)
 }
 
 // ── keygen 输出类型 + 解码辅助 ─────────────────────────────────────────
@@ -479,4 +570,74 @@ fn ot_setup_digest(
     let mut out = [0; 32];
     h.finalize_variable(&mut out).unwrap();
     out
+}
+
+#[cfg(test)]
+mod batch_setup_tests {
+    use super::*;
+    use crate::toy_messenger::ToyMessenger;
+    use dashmap::DashMap;
+    use std::{sync::Arc, time::Duration};
+
+    async fn setup_pair(
+        left_sids: &[String],
+        right_sids: &[String],
+    ) -> (Resultat<Vec<KeygenAux>>, Resultat<Vec<KeygenAux>>) {
+        let db = Arc::new(DashMap::new());
+        let mut left = ToyMessenger::new(db.clone());
+        let mut right = ToyMessenger::new(db);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(
+                ot_setup_many(&mut left, "batch-setup", left_sids, 1, &[2]),
+                ot_setup_many(&mut right, "batch-setup", right_sids, 2, &[1]),
+            )
+        })
+        .await
+        .expect("both signers must finish setup")
+    }
+
+    #[tokio::test]
+    async fn independent_ot_setup_for_each_batch_slot() {
+        let sids = ["item/0".to_owned(), "item/1".to_owned()];
+        let (left, right) = setup_pair(&sids, &sids).await;
+        let left = left.unwrap();
+        let right = right.unwrap();
+        assert_eq!(left.len(), sids.len());
+        assert_eq!(right.len(), sids.len());
+        for ((a, b), sid) in left.iter().zip(&right).zip(&sids) {
+            assert_eq!(&a.keygen_sid, sid);
+            assert_eq!(&b.keygen_sid, sid);
+            assert_eq!(a.seeds.sent[&2], b.seeds.rec[&1]);
+            assert_eq!(
+                a.pprf_seeds.as_sender[&2].setup_digest,
+                b.pprf_seeds.as_receiver[&1].setup_digest
+            );
+            assert_eq!(
+                b.pprf_seeds.as_sender[&1].setup_digest,
+                a.pprf_seeds.as_receiver[&2].setup_digest
+            );
+        }
+        assert_ne!(left[0].seeds.sent[&2], left[1].seeds.sent[&2]);
+        for (slots, peer) in [(&left, 2), (&right, 1)] {
+            assert_ne!(
+                slots[0].pprf_seeds.as_sender[&peer].otp_enc_keys[0],
+                slots[1].pprf_seeds.as_sender[&peer].otp_enc_keys[0]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn different_ot_batch_sizes_fail_at_first_exchange() {
+        let sids = ["item/0".to_owned(), "item/1".to_owned()];
+        let (left, right) = setup_pair(&sids, &sids[..1]).await;
+        for result in [left, right] {
+            assert!(
+                result
+                    .err()
+                    .expect("inconsistent batch sizes")
+                    .to_string()
+                    .contains("OTSetupBatchMismatch")
+            );
+        }
+    }
 }

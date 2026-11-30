@@ -1,8 +1,8 @@
 //! DKLS23 批量 Sign 编排.
 //!
-//! 两轮 OT Setup 后执行三轮签名，与单笔版同形，数据按 $N$ 加宽。
+//! 每笔、每个有向参与方对各自初始化 OT，独立执行单笔宽度的 RVOLE。同轮消息一起交换。
 //! * R1  同时发送批量 nonce 承诺与 SoftSpoken Receiver 消息。
-//! * R2  完成批量 RVOLE (bsize = $2N$).
+//! * R2  逐笔完成 RVOLE 并打开有序 nonce 列表的共同承诺。
 //! * R3  广播 $N$ 组 $(s_0^{(s)}, s_1^{(s)})$ 部分签名, 各自聚合 $s = s_0 / s_1$.
 
 use std::collections::{HashMap, HashSet};
@@ -13,18 +13,17 @@ use serde::{Deserialize, Serialize};
 use svarog_lagrange::{Keystore, VerifiableSecretSharing};
 use svarog_secp256k1::{Point, Scalar, Secp256k1};
 
-use crate::dkg::ot_setup;
+use crate::dkg::{KeygenAux, ot_setup_many};
 use crate::dsg::EcdsaSignature;
 use crate::dsg::helpers::{
     compute_zeta_i, mta_session_id, recovery_id, signing_context, verify_nonce_echo,
     verify_signature_nonce,
 };
+use crate::dsg::rvole::{RVOLEMsg2, rvole_round1, rvole_round2, rvole_round3};
 use crate::dsg::softspoken_ot::{SSReceiverKeys, SoftSpokenMsg1, ss_receiver, ss_sender};
+use crate::secure_messenger::{SecureMessenger, SessionProtocol};
 
 use super::helpers::{digest_after_round1, hash_commitment_r_batch, per_sig_sid, sorted_others};
-use super::rvole::{
-    RVOLEBatchMsg2, empty_msg2, rvole_round1_batch, rvole_round2_batch, rvole_round3_batch,
-};
 
 /// 门限 ECDSA 批量签名. 一次调用完成 N 笔签名.
 pub async fn sign_batch(
@@ -46,7 +45,6 @@ pub async fn sign_batch(
             n_sigs
         )
     );
-    let bsize = 2 * n_sigs;
 
     let i = keystore.i;
     let n_signers = signers.len();
@@ -55,23 +53,26 @@ pub async fn sign_batch(
         "NotASigner",
         format!("party {} not in signers set", i)
     );
-    let mut ch = crate::secure_messenger::SecureMessenger::establish(ch, &sid, &signers, i)
+    let mut ch = SecureMessenger::establish(ch, &sid, &signers, i, SessionProtocol::BatchSign)
         .await
         .catch("SecureChannelFailed", "sign_batch")?;
     let others = sorted_others(&signers, i);
-    let setup_sid = format!("{sid}/batch/ot-setup");
-    let aux = ot_setup(&mut ch, &setup_sid, i, &others)
+    let setup_sid = format!("{sid}/batch/independent-ot/v1");
+    let setup_sids: Vec<_> = (0..n_sigs).map(|s| per_sig_sid(&setup_sid, s)).collect();
+    let mut setups = ot_setup_many(&mut ch, &setup_sid, &setup_sids, i, &others)
         .await
-        .catch("OTSetupFailed", "fresh signing OT setup")?;
+        .catch("OTSetupFailed", "batch signing OT setup")?;
     let context = signing_context(
         &sid,
-        &aux.keygen_sid,
+        &setup_sid,
         &keystore.public_key(),
         &signers,
         &msg_hashes,
         &offsets,
         true,
     );
+
+    let item_contexts: Vec<_> = (0..n_sigs).map(|s| per_sig_sid(&context, s)).collect();
 
     // ── Round 0. 本地准备 ────────────────────────────────────────────
     // 每笔签名一个派生公钥 $\mathrm{pk}'^{(s)} = Y + \nabla x^{(s)}\cdot G$,
@@ -98,22 +99,11 @@ pub async fn sign_batch(
     let lambda_xi = lambda_i.mul(&keystore.xi);
     let sk_per_sig: Vec<Scalar> = (0..n_sigs)
         .map(|s| {
-            let s_sid = per_sig_sid(&context, s);
-            let zeta_s = compute_zeta_i(&aux.seeds, i, &s_sid, &others);
+            let zeta_s = compute_zeta_i(&setups[s].seeds, i, &item_contexts[s], &others);
             lambda_xi.add(&zeta_s).add(&delta_per_share_per_sig[s])
         })
         .collect();
     let pk_i_per_sig: Vec<Point> = sk_per_sig.iter().map(Point::new_gx).collect();
-
-    // RVOLE Sender 输入向量: 按 sig 交错 [r^(1), sk^(1), r^(2), sk^(2), ...].
-    let xa_vec: Vec<Scalar> = (0..n_sigs)
-        .flat_map(|s| [r_per_sig[s].clone(), sk_per_sig[s].clone()])
-        .collect();
-    assert_throw!(
-        xa_vec.len() == bsize,
-        "InternalShape",
-        "xa_vec length mismatch"
-    );
 
     // ── Round 1: 交换批量承诺 ──────────────────────────────────────
     let mut commits: HashMap<usize, [u8; 32]> = HashMap::new();
@@ -127,105 +117,73 @@ pub async fn sign_batch(
         ch.register_recv(slot, &sid, "dsg_batch/r1/commit", j, 0, 0);
     }
 
-    // ── Round 1: 我作 RVOLE Receiver, pair (j -> i) ────────────────
-    // 每对一次 SoftSpoken + 一个 $\beta_{j,i}$ (跨 $N$ 笔共享).
-    let mut rvole_recv_state: HashMap<usize, (Vec<u8>, SSReceiverKeys)> = HashMap::new();
-    let mut beta_table: HashMap<usize, Scalar> = HashMap::new();
-    let mut my_round1_to_j: HashMap<usize, SoftSpokenMsg1> = HashMap::new();
-    let mut their_round1_from_j: HashMap<usize, SoftSpokenMsg1> = HashMap::new();
-
-    for &j in &others {
-        let pair_sid = mta_session_id(&context, j, i);
-        let sender_seed = aux.pprf_seeds.as_sender.get(&j);
-        assert_throw!(
-            sender_seed.is_some(),
-            "MissingPPRFSeed",
-            format!("as_sender[{}]", j)
-        );
-        let sender_seed = sender_seed.unwrap();
-        let (beta_bits_ji, beta_ji) = rvole_round1_batch(&pair_sid);
-        let (round1, recv_out) = ss_receiver(&pair_sid, sender_seed, &beta_bits_ji);
-        rvole_recv_state.insert(j, (beta_bits_ji, recv_out));
-        beta_table.insert(j, beta_ji);
-        my_round1_to_j.insert(j, round1);
-        their_round1_from_j.insert(j, SoftSpokenMsg1::default());
-    }
-
-    for &j in &others {
-        ch.register_send(&my_round1_to_j[&j], &sid, "dsg_batch/r1/mta1", i, j, 0);
-        let slot = their_round1_from_j.get_mut(&j).unwrap();
+    // 每个接收状态只对应一个有向参与方对和一个批内位置。
+    let mut receivers = HashMap::new();
+    let mut their_round1: HashMap<usize, Vec<SoftSpokenMsg1>> =
+        others.iter().map(|&j| (j, Vec::new())).collect();
+    for (&j, slot) in &mut their_round1 {
+        let (states, messages) = start_receivers(&item_contexts, &mut setups, i, j)?;
+        receivers.insert(j, states);
+        ch.register_send(&messages, &sid, "dsg_batch/r1/mta1", i, j, 0);
         ch.register_recv(slot, &sid, "dsg_batch/r1/mta1", j, i, 0);
     }
     ch.exchange()
         .await
         .catch("ExchangeFailed", "dsg_batch round 1")?;
 
-    // 收齐承诺与扩展消息后计算摘要，nonce 的揭示留在下一轮。
     let digest_i = digest_after_round1(&context, &pk_prime_per_sig, &commits, &signers);
-
-    // 本地: $\psi_{i,j}^{(s)} = \phi_i^{(s)} - \beta_{j,i}$ (每对 N 个).
-    let mut psi_to_j: HashMap<usize, Vec<Scalar>> = HashMap::new();
-    for &j in &others {
-        let beta_ji = &beta_table[&j];
-        let psis: Vec<Scalar> = (0..n_sigs).map(|s| phi_per_sig[s].sub(beta_ji)).collect();
-        psi_to_j.insert(j, psis);
-    }
-
-    // ── Round 2: 我作 RVOLE Sender, pair (i -> j); 顺路发预签数据 ──
-    let mut my_r2: HashMap<usize, Round2P2P> = HashMap::new();
-    let mut their_r2: HashMap<usize, Round2P2P> = HashMap::new();
-    let mut sender_c_uv: HashMap<usize, Vec<Scalar>> = HashMap::new();
-
-    let empty_r2_template = Round2P2P {
-        rvole_output: empty_msg2(bsize),
-        digest: [0u8; 32],
-        pk_i_per_sig: vec![Point::default(); n_sigs],
-        big_r_per_sig: vec![Point::default(); n_sigs],
-        blind: [0u8; 32],
-        gamma_u_per_sig: vec![Point::default(); n_sigs],
-        gamma_v_per_sig: vec![Point::default(); n_sigs],
-        psi_per_sig: vec![Scalar::default(); n_sigs],
+    let opening = BatchOpening {
+        digest: digest_i,
+        blind: blind_i,
+        nonces: big_r_per_sig.clone(),
     };
-
-    for &j in &others {
-        let pair_sid = mta_session_id(&context, i, j);
-        let recv_seed = aux.pprf_seeds.as_receiver.get(&j);
-        assert_throw!(
-            recv_seed.is_some(),
-            "MissingPPRFSeed",
-            format!("as_receiver[{}]", j)
-        );
-        let recv_seed = recv_seed.unwrap();
-        let send_out = ss_sender(&pair_sid, recv_seed, &their_round1_from_j[&j])
-            .catch("SoftSpokenOTFailed", format!("to j={}", j))?;
-        let (rvole_out, c_vec) = rvole_round2_batch(&pair_sid, send_out, &xa_vec);
-        let mut gamma_u = Vec::with_capacity(n_sigs);
-        let mut gamma_v = Vec::with_capacity(n_sigs);
-        for s in 0..n_sigs {
-            gamma_u.push(Point::new_gx(&c_vec[2 * s]));
-            gamma_v.push(Point::new_gx(&c_vec[2 * s + 1]));
-        }
-        sender_c_uv.insert(j, c_vec);
-        my_r2.insert(
-            j,
-            Round2P2P {
-                rvole_output: rvole_out,
-                digest: digest_i,
-                pk_i_per_sig: pk_i_per_sig.clone(),
-                big_r_per_sig: big_r_per_sig.clone(),
-                blind: blind_i,
-                gamma_u_per_sig: gamma_u,
-                gamma_v_per_sig: gamma_v,
-                psi_per_sig: psi_to_j[&j].clone(),
-            },
-        );
-        their_r2.insert(j, empty_r2_template.clone());
+    let mut openings: HashMap<usize, BatchOpening> = others
+        .iter()
+        .map(|&j| (j, BatchOpening::default()))
+        .collect();
+    ch.register_send(&opening, &sid, "dsg_batch/r2/opening", i, 0, 0);
+    for (&j, slot) in &mut openings {
+        ch.register_recv(slot, &sid, "dsg_batch/r2/opening", j, 0, 0);
     }
 
-    for &j in &others {
-        ch.register_send(&my_r2[&j], &sid, "dsg_batch/r2/p2p", i, j, 0);
-        let slot = their_r2.get_mut(&j).unwrap();
-        ch.register_recv(slot, &sid, "dsg_batch/r2/p2p", j, i, 0);
+    // 每项单独编码，避免把整批修正矩阵装入一条有长度限制的消息。
+    let mut their_r2: HashMap<usize, Vec<Option<Round2Item>>> =
+        others.iter().map(|&j| (j, vec![None; n_sigs])).collect();
+    let mut sender_shares = HashMap::new();
+    for (&j, slots) in &mut their_r2 {
+        let messages = &their_round1[&j];
+        assert_throw!(
+            messages.len() == n_sigs,
+            "ShapeMismatch",
+            format!("dsg_batch: peer {j} sent a different number of OT messages")
+        );
+        let mut shares = Vec::with_capacity(n_sigs);
+        for (s, slot) in slots.iter_mut().enumerate() {
+            let pair_sid = mta_session_id(&item_contexts[s], i, j);
+            let seed = setups[s]
+                .pprf_seeds
+                .as_receiver
+                .remove(&j)
+                .ifnone("MissingPPRFSeed", format!("sender to peer {j}, entry {s}"))?;
+            let send_out = ss_sender(&pair_sid, &seed, &messages[s])
+                .catch("SoftSpokenOTFailed", format!("to peer {j}, entry {s}"))?;
+            let (output, c) = rvole_round2(
+                &pair_sid,
+                send_out,
+                &[r_per_sig[s].clone(), sk_per_sig[s].clone()],
+            );
+            let message = Some(Round2Item {
+                rvole_output: output,
+                pk: pk_i_per_sig[s],
+                gamma_u: Point::new_gx(&c[0]),
+                gamma_v: Point::new_gx(&c[1]),
+                psi: phi_per_sig[s].sub(&receivers[&j][s].mask),
+            });
+            ch.register_send(&message, &sid, "dsg_batch/r2/mta2", i, j, s);
+            ch.register_recv(slot, &sid, "dsg_batch/r2/mta2", j, i, s);
+            shares.push(c);
+        }
+        sender_shares.insert(j, shares);
     }
     ch.exchange()
         .await
@@ -239,63 +197,51 @@ pub async fn sign_batch(
     let mut sum_v_per_sig = vec![Scalar::default(); n_sigs];
 
     for &j in &others {
-        let r2 = &their_r2[&j];
-
+        let opening = &openings[&j];
         assert_throw!(
-            r2.digest == digest_i,
-            "DigestMismatch",
-            format!("dsg_batch: peer {} digest mismatch", j)
+            opening.digest == digest_i && opening.nonces.len() == n_sigs,
+            "InvalidOpening",
+            format!("dsg_batch: peer {j} disagrees on the batch or its commitments")
         );
-        assert_throw!(
-            r2.big_r_per_sig.len() == n_sigs
-                && r2.pk_i_per_sig.len() == n_sigs
-                && r2.gamma_u_per_sig.len() == n_sigs
-                && r2.gamma_v_per_sig.len() == n_sigs
-                && r2.psi_per_sig.len() == n_sigs,
-            "ShapeMismatch",
-            format!("dsg_batch: peer {} wrong per-sig shape", j)
-        );
-        let recomputed = hash_commitment_r_batch(&context, &r2.big_r_per_sig, &r2.blind);
+        let recomputed = hash_commitment_r_batch(&context, &opening.nonces, &opening.blind);
         assert_throw!(
             recomputed == commits[&j],
             "InvalidCommitment",
-            format!("dsg_batch: peer {} R-commitment open mismatch", j)
+            format!("dsg_batch: peer {j} nonce commitment open mismatch")
         );
 
-        let (beta_bits_ji, recv_out) = rvole_recv_state.remove(&j).unwrap();
-        let beta_ji = beta_table.remove(&j).unwrap();
-        let pair_sid = mta_session_id(&context, j, i);
-        let d_vec = rvole_round3_batch(&pair_sid, bsize, &beta_bits_ji, recv_out, &r2.rvole_output)
-            .catch("RVOLEReceiverFailed", format!("from j={}", j))?;
-
-        for s in 0..n_sigs {
-            let d_u = &d_vec[2 * s];
-            let d_v = &d_vec[2 * s + 1];
-
-            // $R_j^{(s)} \cdot \beta_{j,i} = G\cdot d_u + \Gamma_u^{(s)}$
-            let lhs1 = r2.big_r_per_sig[s].mul_x(&beta_ji);
-            let rhs1 = r2.gamma_u_per_sig[s].add_gx(d_u);
+        let states = receivers.remove(&j).unwrap();
+        let replies = their_r2.remove(&j).unwrap();
+        let shares = &sender_shares[&j];
+        for (s, (receiver, reply)) in states.into_iter().zip(replies).enumerate() {
+            let r2 = reply.ifnone(
+                "MissingRound2Item",
+                format!("dsg_batch: peer {j}, entry {s}"),
+            )?;
+            let d = rvole_round3(
+                &receiver.sid,
+                &receiver.bits,
+                receiver.keys,
+                &r2.rvole_output,
+            )
+            .catch("RVOLEReceiverFailed", format!("from peer {j}, entry {s}"))?;
+            let nonce = &opening.nonces[s];
             assert_throw!(
-                lhs1 == rhs1,
+                nonce.mul_x(&receiver.mask) == r2.gamma_u.add_gx(&d[0]),
                 "RVOLEConsistencyU",
-                format!("dsg_batch: R-side check failed for j={} s={}", j, s)
+                format!("dsg_batch: R-side check failed for peer {j}, entry {s}")
             );
-            // $\mathrm{pk}_j^{(s)} \cdot \beta_{j,i} = G\cdot d_v + \Gamma_v^{(s)}$
-            let lhs2 = r2.pk_i_per_sig[s].mul_x(&beta_ji);
-            let rhs2 = r2.gamma_v_per_sig[s].add_gx(d_v);
             assert_throw!(
-                lhs2 == rhs2,
+                r2.pk.mul_x(&receiver.mask) == r2.gamma_v.add_gx(&d[1]),
                 "RVOLEConsistencyV",
-                format!("dsg_batch: pk-side check failed for j={} s={}", j, s)
+                format!("dsg_batch: pk-side check failed for peer {j}, entry {s}")
             );
-
-            big_r_sum[s] = big_r_sum[s].add(&r2.big_r_per_sig[s]);
-            sum_pk_per_sig[s] = sum_pk_per_sig[s].add(&r2.pk_i_per_sig[s]);
-            sum_psi_to_me_per_sig[s] = sum_psi_to_me_per_sig[s].add(&r2.psi_per_sig[s]);
-
-            let c = &sender_c_uv[&j];
-            sum_u_per_sig[s] = sum_u_per_sig[s].add(&c[2 * s]).add(d_u);
-            sum_v_per_sig[s] = sum_v_per_sig[s].add(&c[2 * s + 1]).add(d_v);
+            big_r_sum[s] = big_r_sum[s].add(nonce);
+            sum_pk_per_sig[s] = sum_pk_per_sig[s].add(&r2.pk);
+            sum_psi_to_me_per_sig[s] = sum_psi_to_me_per_sig[s].add(&r2.psi);
+            let c = &shares[s];
+            sum_u_per_sig[s] = sum_u_per_sig[s].add(&c[0]).add(&d[0]);
+            sum_v_per_sig[s] = sum_v_per_sig[s].add(&c[1]).add(&d[1]);
         }
     }
 
@@ -392,21 +338,55 @@ pub async fn sign_batch(
 
 // ── 轮间消息 ─────────────────────────────────────────────────────────────
 
-/// Round 2 P2P 包: 批量 RVOLE Sender 回包 + R/pk 揭示 + $\Gamma$ 一致性 + $\psi$.
+struct ItemReceiver {
+    sid: String,
+    bits: Vec<u8>,
+    mask: Scalar,
+    keys: SSReceiverKeys,
+}
+
+// 绑定批内索引，并逐项消费本次 setup 的独立 PPRF 种子。
+fn start_receivers(
+    contexts: &[String],
+    setups: &mut [KeygenAux],
+    me: usize,
+    peer: usize,
+) -> Resultat<(Vec<ItemReceiver>, Vec<SoftSpokenMsg1>)> {
+    let mut states = Vec::with_capacity(contexts.len());
+    let mut messages = Vec::with_capacity(contexts.len());
+    for (s, (context, setup)) in contexts.iter().zip(setups).enumerate() {
+        let sid = mta_session_id(context, peer, me);
+        let seed = setup.pprf_seeds.as_sender.remove(&peer).ifnone(
+            "MissingPPRFSeed",
+            format!("receiver from peer {peer}, entry {s}"),
+        )?;
+        let (bits, mask) = rvole_round1(&sid);
+        let (message, keys) = ss_receiver(&sid, &seed, &bits);
+        states.push(ItemReceiver {
+            sid,
+            bits,
+            mask,
+            keys,
+        });
+        messages.push(message);
+    }
+    Ok((states, messages))
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Round2P2P {
-    rvole_output: RVOLEBatchMsg2,
+struct BatchOpening {
     digest: [u8; 32],
-    /// $\mathrm{pk}_i^{(s)} = \mathrm{sk}_i^{(s)}\cdot G$, $N$ 个.
-    pk_i_per_sig: Vec<Point>,
-    /// $R_i^{(s)} = r_i^{(s)}\cdot G$, $N$ 个.
-    big_r_per_sig: Vec<Point>,
     blind: [u8; 32],
-    /// $\Gamma^{(u, s)}_{i,j}$, $\Gamma^{(v, s)}_{i,j}$, 各 $N$ 个.
-    gamma_u_per_sig: Vec<Point>,
-    gamma_v_per_sig: Vec<Point>,
-    /// $\psi_{i,j}^{(s)} = \phi_i^{(s)} - \beta_{j,i}$, 每笔签名一个.
-    psi_per_sig: Vec<Scalar>,
+    nonces: Vec<Point>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Round2Item {
+    rvole_output: RVOLEMsg2,
+    pk: Point,
+    gamma_u: Point,
+    gamma_v: Point,
+    psi: Scalar,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -426,6 +406,38 @@ mod tests {
     use crate::toy_messenger::ToyMessenger;
     use dashmap::DashMap;
     use std::sync::Arc;
+
+    #[test]
+    fn each_entry_consumes_its_own_receiver_setup_and_draws_new_masks() {
+        use crate::dkg::{PPRFSeeds, PPRFSenderOTSeed, PairwiseSeeds};
+        let contexts = [per_sig_sid("batch", 0), per_sig_sid("batch", 1)];
+        let mut setups: Vec<_> = contexts
+            .iter()
+            .map(|sid| KeygenAux {
+                keygen_sid: sid.clone(),
+                pprf_seeds: PPRFSeeds {
+                    as_sender: HashMap::from([(2, PPRFSenderOTSeed::default())]),
+                    as_receiver: HashMap::new(),
+                },
+                seeds: PairwiseSeeds {
+                    sent: HashMap::new(),
+                    rec: HashMap::new(),
+                },
+            })
+            .collect();
+        let (states, messages) = start_receivers(&contexts, &mut setups, 1, 2).unwrap();
+        assert_eq!(states.len(), 2);
+        assert_eq!(messages.len(), 2);
+        assert_ne!(states[0].sid, states[1].sid);
+        assert_ne!(states[0].bits, states[1].bits);
+        assert_ne!(states[0].mask, states[1].mask);
+        assert!(
+            setups
+                .iter()
+                .all(|setup| setup.pprf_seeds.as_sender.is_empty())
+        );
+        assert!(start_receivers(&contexts, &mut setups, 1, 2).is_err());
+    }
 
     async fn run_dkg(n: usize, th: usize) -> Vec<Keystore<Secp256k1>> {
         let players: HashSet<usize> = (1..=n).collect();
@@ -457,6 +469,7 @@ mod tests {
         offsets: Vec<Scalar>,
     ) {
         assert_eq!(offsets.len(), msgs.len());
+        let base_pk = keystores[0].public_key();
         let db = Arc::new(DashMap::new());
         let sid = "batch-sign-sid".to_string();
         let mut handles = Vec::new();
@@ -484,6 +497,14 @@ mod tests {
         }
         let first = all[0].clone();
         assert_eq!(first.len(), msgs.len());
+        for (s, sig) in first.iter().enumerate() {
+            let inverse = sig.s.inv_ct();
+            let msg = Scalar::new_from_bytes(&msgs[s]);
+            let pk = base_pk.add_gx(&offsets[s]);
+            let point = pk.mul_x(&sig.r.mul(&inverse)).add_gx(&msg.mul(&inverse));
+            assert_eq!(Scalar::new_from_bytes(&point.to_bytes_long()[1..33]), sig.r);
+            assert_eq!(recovery_id(&point), sig.v);
+        }
         for batch in &all[1..] {
             assert_eq!(batch.len(), first.len());
             for s in 0..first.len() {
@@ -498,7 +519,8 @@ mod tests {
     async fn test_batch_sign_2_of_2_n3() {
         let keystores = run_dkg(2, 2).await;
         let signers: HashSet<usize> = [1usize, 2].iter().copied().collect();
-        let msgs: Vec<[u8; 32]> = (0..3u8).map(|x| [x; 32]).collect();
+        // Identical messages at distinct positions still use independent OT sessions.
+        let msgs = vec![[0; 32], [0; 32], [2; 32]];
         let offsets = vec![Scalar::default(); msgs.len()];
         run_batch_sign(keystores, signers, msgs, offsets).await;
     }

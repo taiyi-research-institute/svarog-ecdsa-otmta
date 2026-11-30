@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::hash::FramedHash;
+use crate::secure_messenger::{SecureMessenger, SessionProtocol};
 
 use curve_abstract::{TrMessenger, TrPoint, TrScalar};
 use erreur::*;
@@ -44,7 +45,7 @@ pub async fn sign(
         "NotASigner",
         format!("party {} not in signers set", i)
     );
-    let mut ch = crate::secure_messenger::SecureMessenger::establish(ch, &sid, &signers, i)
+    let mut ch = SecureMessenger::establish(ch, &sid, &signers, i, SessionProtocol::SingleSign)
         .await
         .catch("SecureChannelFailed", "sign")?;
     let others = sorted_others(&signers, i);

@@ -7,10 +7,15 @@
 //! 论文出处: Masny–Rindal, "Endemic OT", Fig.8,
 //! <https://eprint.iacr.org/2019/706.pdf>.
 
-use curve_abstract::{TrPoint, TrScalar};
+use curve_abstract::{TrCurve, TrPoint, TrScalar};
 use erreur::*;
+use k256::elliptic_curve::{
+    hash2curve::{ExpandMsgXmd, GroupDigest},
+    sec1::ToEncodedPoint,
+};
 use serde::{Deserialize, Serialize};
-use svarog_secp256k1::{Point, Scalar};
+use sha2::Sha256;
+use svarog_secp256k1::{Point, Scalar, Secp256k1};
 
 use crate::rng::fill_random;
 
@@ -32,17 +37,10 @@ pub fn round1(sid: &str, ret_msg1: &mut EndemicOTMsg1) -> EndemicOTRound1 {
         // $R_{1-w}$ 由 hash-to-curve 生成, 确保离散对数未知.
         let mut nonce = [0u8; 32];
         fill_random(&mut nonce);
-        let Rblind = hash_to_curve(&nonce);
+        let Rblind = ot_point(SAMPLE_DST, sid, idx, 1 - choice_bit, &nonce);
 
-        // $R_w$, 详见 `03-endemic-ot.md` 公式 (Rw).
-        let hw = Point::new_gx(&Scalar::new_from_bytes(&hash!(
-            KAPPA_BYTES;
-            b"endemic-ot-h",
-            choice_bit.to_be_bytes(),
-            endemic_ot_idx(idx).to_be_bytes(),
-            sid.as_bytes(),
-            Rblind.to_bytes()
-        )));
+        // MR19 Fig. 8: H_w 对另一分支的点进行群哈希。
+        let hw = ot_point(MASK_DST, sid, idx, choice_bit, &Rblind.to_bytes());
         let Rchoose = Point::new_gx(blind).sub(&hw);
 
         if choice_bit == 0 {
@@ -95,22 +93,8 @@ pub fn round2(
         let r_0 = &msg1.R0_list[idx];
         let r_1 = &msg1.R1_list[idx];
 
-        let Mb0 = r_0.add(&Point::new_gx(&Scalar::new_from_bytes(&hash!(
-            KAPPA_BYTES;
-            b"endemic-ot-h",
-            0u16.to_be_bytes(),
-            endemic_ot_idx(idx).to_be_bytes(),
-            sid.as_bytes(),
-            r_1.to_bytes()
-        ))));
-        let Mb1 = r_1.add(&Point::new_gx(&Scalar::new_from_bytes(&hash!(
-            KAPPA_BYTES;
-            b"endemic-ot-h",
-            1u16.to_be_bytes(),
-            endemic_ot_idx(idx).to_be_bytes(),
-            sid.as_bytes(),
-            r_0.to_bytes()
-        ))));
+        let Mb0 = r_0.add(&ot_point(MASK_DST, sid, idx, 0, &r_1.to_bytes()));
+        let Mb1 = r_1.add(&ot_point(MASK_DST, sid, idx, 1, &r_0.to_bytes()));
 
         let ta0 = Scalar::new_rand();
         let ta1 = Scalar::new_rand();
@@ -241,22 +225,31 @@ fn extract_bit(packed: &[u8], idx: usize) -> u8 {
     (packed[idx / 8] >> (idx % 8)) & 1
 }
 
-/// Hash-to-curve: 把 `seed` 映射到一个离散对数未知的 secp256k1 点.
-///
-/// try-and-increment 法: 每轮哈希得候选横坐标, 检查其是否存在对应纵坐标.
-/// 单轮成功率 ~50%, 期望迭代 2 次.
-fn hash_to_curve(seed: &[u8]) -> Point {
-    let mut ctr: u32 = 0;
-    loop {
-        let x = hash!(32; b"endemic-ot-htg", seed, ctr.to_be_bytes());
-        let mut buf = [0u8; 33];
-        buf[0] = 0x02;
-        buf[1..].copy_from_slice(&x);
-        if let Ok(p) = Point::new_from_bytes(&buf) {
-            return p;
-        }
-        ctr += 1;
+// 协议版本、用途及 RFC 9380 套件分离。sid 在 OT 初始化时已绑定双方角色和方向。
+const MASK_DST: &[u8] = b"SVAROG-EndemicOT-v1-Mask-secp256k1_XMD:SHA-256_SSWU_RO_";
+const SAMPLE_DST: &[u8] = b"SVAROG-EndemicOT-v1-Sample-secp256k1_XMD:SHA-256_SSWU_RO_";
+
+fn ot_point(dst: &[u8], sid: &str, idx: usize, branch: u16, value: &[u8]) -> Point {
+    // 变长字段有显式长度，槽号及分支各占两个字节。
+    let fields: &[&[u8]] = &[
+        &(sid.len() as u64).to_be_bytes(),
+        sid.as_bytes(),
+        &endemic_ot_idx(idx).to_be_bytes(),
+        &branch.to_be_bytes(),
+        &(value.len() as u64).to_be_bytes(),
+        value,
+    ];
+    hash_to_curve(fields, dst)
+}
+
+fn hash_to_curve(fields: &[&[u8]], dst: &[u8]) -> Point {
+    let group_point = k256::Secp256k1::hash_from_bytes::<ExpandMsgXmd<Sha256>>(fields, &[dst])
+        .expect("RFC 9380 suite has fixed output length and nonempty DST");
+    let encoded = group_point.to_affine().to_encoded_point(true);
+    if encoded.is_identity() {
+        return *Secp256k1::identity();
     }
+    Point::new_from_bytes(encoded.as_bytes()).expect("k256 produced a valid secp256k1 point")
 }
 
 // ════════════════════════════════════════════════
@@ -266,9 +259,6 @@ fn hash_to_curve(seed: &[u8]) -> Point {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use curve_abstract::{TrPoint, TrScalar};
-    use rand::Rng;
-    use svarog_secp256k1::{Point, Scalar};
 
     /// 正确性测试: Receiver 的 $\rho_w$ 必须等于 Sender 的 $\rho_w$.
     #[test]
@@ -298,100 +288,70 @@ mod tests {
         }
     }
 
-    /// 安全漏洞复现: 恶意 Receiver 若知道 $R_{1-w}$ 的离散对数, 即可恢复 $\rho_{1-w}$,
-    /// 验证了 `notes/03-endemic-ot.md` §5 的攻击 (打破对 Sender 的隐私).
-    ///
-    /// 攻击思路: 若 $R_{1-w} = s\cdot G$ 且 $s$ 已知, 那么
-    /// $M_{b,1-w} = (s + \alpha_{1-w})\cdot G$, 进而
-    /// $t_{a,1-w}\cdot M_{b,1-w} = (s + \alpha_{1-w})\cdot M_{a,1-w}$.
-    /// 攻击者用 $(s, \alpha_{1-w}, M_{a,1-w})$ 即可重算 $\rho_{1-w}$.
     #[test]
-    fn test_evil_receiver_breaks_sender_privacy() {
-        let sid = "test-evil-receiver";
+    fn rfc9380_secp256k1_vectors() {
+        // RFC 9380, Appendix J.8.1. SEC1 前缀取自向量中 P.y 的奇偶性。
+        let dst = b"QUUX-V01-CS02-with-secp256k1_XMD:SHA-256_SSWU_RO_";
+        let q128 = format!("q128_{}", "q".repeat(128));
+        let a512 = format!("a512_{}", "a".repeat(512));
+        let vectors: &[(&[u8], &str)] = &[
+            (
+                b"",
+                "03c1cae290e291aee617ebaef1be6d73861479c48b841eaba9b7b5852ddfeb1346",
+            ),
+            (
+                b"abc",
+                "023377e01eab42db296b512293120c6cee72b6ecf9f9205760bd9ff11fb3cb2c4b",
+            ),
+            (
+                b"abcdef0123456789",
+                "02bac54083f293f1fe08e4a70137260aa90783a5cb84d3f35848b324d0674b0e3a",
+            ),
+            (
+                q128.as_bytes(),
+                "03e2167bc785333a37aa562f021f1e881defb853839babf52a7f72b102e41890e9",
+            ),
+            (
+                a512.as_bytes(),
+                "02e3c8d35aaaf0b9b647e88a0a0a7ee5d5bed5ad38238152e4e6fd8c1f8cb7c998",
+            ),
+        ];
+        for &(msg, expected) in vectors {
+            let encoded: String = hash_to_curve(&[msg], dst)
+                .to_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            assert_eq!(encoded, expected);
+        }
+    }
 
-        // --- Evil Receiver: same as EndemicOTReceiver::new but retains s. ---
-        let mut choices = vec![0u8; KAPPA_BYTES];
-        rand::rng().fill_bytes(&mut choices);
-        let blind_terms: Vec<Scalar> = (0..KAPPA).map(|_| Scalar::new_rand()).collect();
-        let mut evil_s_terms: Vec<Scalar> = Vec::with_capacity(KAPPA);
+    #[test]
+    fn point_hash_binds_role_and_instance() {
+        let input = Secp256k1::generator().to_bytes();
+        let reference = ot_point(MASK_DST, "s=1/r=2", 3, 0, &input);
+        for other in [
+            ot_point(SAMPLE_DST, "s=1/r=2", 3, 0, &input),
+            ot_point(MASK_DST, "s=2/r=1", 3, 0, &input),
+            ot_point(MASK_DST, "s=1/r=2", 4, 0, &input),
+            ot_point(MASK_DST, "s=1/r=2", 3, 1, &input),
+            ot_point(MASK_DST, "s=1/r=2", 3, 0, &reference.to_bytes()),
+        ] {
+            assert_ne!(reference, other);
+        }
+    }
 
-        let mut msg1 = EndemicOTMsg1 {
-            R0_list: Vec::with_capacity(KAPPA),
-            R1_list: Vec::with_capacity(KAPPA),
-        };
-
-        for idx in 0..KAPPA {
-            let choice_bit = u16::from(extract_bit(&choices, idx));
-            let blind = &blind_terms[idx];
-
-            let s = Scalar::new_rand();
-            let Rblind = Point::new_gx(&s);
-            evil_s_terms.push(s);
-
-            let hw = Point::new_gx(&Scalar::new_from_bytes(&hash!(
-                KAPPA_BYTES;
-                b"endemic-ot-h",
-                choice_bit.to_be_bytes(),
-                endemic_ot_idx(idx).to_be_bytes(),
-                sid.as_bytes(),
-                Rblind.to_bytes()
-            )));
-            let Rchoose = Point::new_gx(blind).sub(&hw);
-
-            if choice_bit == 0 {
-                msg1.R0_list.push(Rchoose);
-                msg1.R1_list.push(Rblind);
-            } else {
-                msg1.R0_list.push(Rblind);
-                msg1.R1_list.push(Rchoose);
+    #[test]
+    fn opposite_branch_sampler_covers_both_point_signs() {
+        let mut signs = [false; 2];
+        for seed in 0..32 {
+            let point = ot_point(SAMPLE_DST, "sampler-test", 0, 0, &[seed; 32]);
+            match point.to_bytes()[0] {
+                0x02 => signs[0] = true,
+                0x03 => signs[1] = true,
+                _ => panic!("expected a compressed affine test point"),
             }
         }
-
-        let mut msg2 = EndemicOTMsg2::default();
-        let sender_output = round2(sid, &msg1, &mut msg2).unwrap();
-
-        // --- Evil Receiver computes rho_{1-w} for every idx. ---
-        for idx in 0..KAPPA {
-            let w = extract_bit(&choices, idx);
-            // r_w is the R point for the chosen side; alpha is hashed with (1-w, idx, sid, r_w).
-            let (one_minus_w, r_w, m_a_other) = if w == 0 {
-                (1u16, &msg1.R0_list[idx], &msg2.ma1_list[idx])
-            } else {
-                (0u16, &msg1.R1_list[idx], &msg2.ma0_list[idx])
-            };
-
-            // alpha_{1-w} = H(1-w, idx, sid, R_w)  — public info
-            let alpha = Scalar::new_from_bytes(&hash!(
-                KAPPA_BYTES;
-                b"endemic-ot-h",
-                one_minus_w.to_be_bytes(),
-                endemic_ot_idx(idx).to_be_bytes(),
-                sid.as_bytes(),
-                r_w.to_bytes()
-            ));
-
-            // t_{a,1-w} * M_{b,1-w} = (s + alpha) * M_{a,1-w}
-            let shared = m_a_other.mul_x(&evil_s_terms[idx].add(&alpha));
-
-            let evil_rho = hash!(
-                KAPPA_BYTES;
-                b"endemic-ot-seed",
-                sid.as_bytes(),
-                endemic_ot_idx(idx).to_be_bytes(),
-                shared.to_bytes()
-            );
-
-            let sender_rho_other = if w == 0 {
-                &sender_output.rho_1_list[idx]
-            } else {
-                &sender_output.rho_0_list[idx]
-            };
-
-            assert_eq!(
-                evil_rho, *sender_rho_other,
-                "evil receiver failed to recover rho_{{1-w}}: idx={}, w={}",
-                idx, w
-            );
-        }
+        assert_eq!(signs, [true, true]);
     }
 }

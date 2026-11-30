@@ -98,12 +98,31 @@ pub(crate) struct SecureMessenger<M: TrMessenger> {
 // the private call sites must retain them throughout exchange.
 unsafe impl<M: TrMessenger> Send for SecureMessenger<M> {}
 
+#[derive(Clone, Copy)]
+pub(crate) enum SessionProtocol {
+    KeyManagement,
+    SingleSign,
+    BatchSign,
+}
+
+impl SessionProtocol {
+    fn prologue(self) -> &'static [u8] {
+        match self {
+            // Preserve the existing keygen and reshare handshake.
+            Self::KeyManagement => b"svarog-noise-nn-v1",
+            Self::SingleSign => b"svarog-ecdsa-otmta/sign/v2",
+            Self::BatchSign => b"svarog-ecdsa-otmta/batch/v2",
+        }
+    }
+}
+
 impl<M: TrMessenger> SecureMessenger<M> {
     pub(crate) async fn establish(
         inner: M,
         sid: &str,
         players: &HashSet<usize>,
         me: usize,
+        protocol: SessionProtocol,
     ) -> Result<Self, SecureError> {
         if !players.contains(&me) || players.contains(&0) || sid.is_empty() {
             return Err(err("invalid secure-session participants or sid"));
@@ -117,7 +136,7 @@ impl<M: TrMessenger> SecureMessenger<M> {
                 continue;
             }
             // Length-prefix sid and the ordered participant pair in the transcript.
-            let mut prologue = b"svarog-noise-nn-v1".to_vec();
+            let mut prologue = protocol.prologue().to_vec();
             prologue.extend_from_slice(&(sid.len() as u64).to_be_bytes());
             prologue.extend_from_slice(sid.as_bytes());
             prologue.extend_from_slice(&(me.min(peer) as u64).to_be_bytes());
@@ -496,10 +515,47 @@ mod tests {
         let db = Arc::new(DashMap::new());
         let players = HashSet::from([1, 2]);
         let (a, b) = tokio::join!(
-            SecureMessenger::establish(ToyMessenger::new(db.clone()), "session", &players, 1),
-            SecureMessenger::establish(ToyMessenger::new(db.clone()), "session", &players, 2)
+            SecureMessenger::establish(
+                ToyMessenger::new(db.clone()),
+                "session",
+                &players,
+                1,
+                SessionProtocol::SingleSign
+            ),
+            SecureMessenger::establish(
+                ToyMessenger::new(db.clone()),
+                "session",
+                &players,
+                2,
+                SessionProtocol::SingleSign
+            )
         );
         (a.unwrap(), b.unwrap(), db)
+    }
+
+    #[tokio::test]
+    async fn signing_handshake_rejects_legacy_protocol() {
+        let players = HashSet::from([1, 2]);
+        for protocol in [SessionProtocol::SingleSign, SessionProtocol::BatchSign] {
+            let db = Arc::new(DashMap::new());
+            let (initiator, _) = tokio::join!(
+                SecureMessenger::establish(
+                    ToyMessenger::new(db.clone()),
+                    "upgrade",
+                    &players,
+                    1,
+                    protocol
+                ),
+                SecureMessenger::establish(
+                    ToyMessenger::new(db),
+                    "upgrade",
+                    &players,
+                    2,
+                    SessionProtocol::KeyManagement
+                )
+            );
+            assert!(initiator.is_err());
+        }
     }
 
     #[tokio::test]

@@ -1,5 +1,7 @@
 # 2026 年协议补丁与哈希编码 v2
 
+本文记录 0.4.4 以前的协议设计和当时的测试结果。0.4.4 的基础 OT 群哈希、逐笔独立的批签乘法及升级要求见 [版本与兼容性](README.md#版本与兼容性)。
+
 本次修改覆盖单笔 `sign`、批量 `sign_batch`，以及二者共用的 DKG、PPRF、SoftSpoken。
 sign-heavy 每次先执行两轮 OT Setup，再执行三轮签名，共五轮；保留提前生成 gadget 的 Variant III。
 补丁来源是 [2026-976](https://eprint.iacr.org/2026/976) 与 [2026-929](https://eprint.iacr.org/2026/929)；下文区分论文要求与本仓库的编码约定。

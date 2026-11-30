@@ -17,7 +17,7 @@
 
 mod gf2pow128;
 pub(crate) mod helpers;
-mod rvole;
+pub(crate) mod rvole;
 pub(crate) mod softspoken_ot;
 
 mod dsg_orch;

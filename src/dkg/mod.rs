@@ -5,4 +5,4 @@ pub use softspoken_pprf::{PPRFReceiverOTSeed, PPRFSenderOTSeed};
 
 mod dkg_orch;
 pub use dkg_orch::*;
-pub(crate) use dkg_orch::{KeygenMode, keygen_inner, ot_setup};
+pub(crate) use dkg_orch::{KeygenMode, keygen_inner, ot_setup, ot_setup_many};

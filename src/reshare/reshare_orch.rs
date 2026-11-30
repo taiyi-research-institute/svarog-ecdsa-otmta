@@ -40,6 +40,7 @@ use svarog_lagrange::{Keystore, VerifiableSecretSharing};
 use svarog_secp256k1::{Point, Scalar, Secp256k1};
 
 use super::super::dkg::{KeygenMode, keygen_inner};
+use crate::secure_messenger::{SecureMessenger, SessionProtocol};
 
 /// Round 0a 的存活宣告.
 ///
@@ -82,9 +83,10 @@ pub async fn reshare(
         );
     }
 
-    let mut ch = crate::secure_messenger::SecureMessenger::establish(ch, &sid, &new_players, i)
-        .await
-        .catch("SecureChannelFailed", "reshare")?;
+    let mut ch =
+        SecureMessenger::establish(ch, &sid, &new_players, i, SessionProtocol::KeyManagement)
+            .await
+            .catch("SecureChannelFailed", "reshare")?;
 
     let others: Vec<usize> = {
         let mut v: Vec<usize> = new_players.iter().copied().filter(|&p| p != i).collect();

@@ -67,8 +67,8 @@ pub(crate) fn scalar(domain: &[u8], args: &[&[u8]]) -> svarog_secp256k1::Scalar 
 
 #[cfg(test)]
 mod tests {
-    use curve_abstract::{TrCurve, TrPoint, TrScalar};
-    use svarog_secp256k1::{Point, Scalar, Secp256k1};
+    use curve_abstract::{TrCurve, TrPoint};
+    use svarog_secp256k1::Secp256k1;
 
     #[test]
     fn test_hash_macros_accept_mixed_inputs() {
@@ -97,26 +97,6 @@ mod tests {
             vec![4u8, 5, 6]
         );
         assert_eq!(digest_a, digest_b);
-
-        let point_a = Point::new_gx(&Scalar::new_from_bytes(&hash!(
-            32;
-            b"endemic-ot-h",
-            0u16.to_be_bytes(),
-            7u16.to_be_bytes(),
-            sid.as_bytes(),
-            point.to_bytes(),
-            [9u8, 8, 7]
-        )));
-        let point_b = Point::new_gx(&Scalar::new_from_bytes(&hash!(
-            32;
-            b"endemic-ot-h",
-            0u16.to_be_bytes(),
-            7u16.to_be_bytes(),
-            sid_owned.as_bytes(),
-            point.to_bytes(),
-            [9u8, 8, 7]
-        )));
-        assert_eq!(point_a, point_b);
     }
 }
 
