@@ -53,6 +53,14 @@ pub async fn sign_batch(
         "NotASigner",
         format!("party {} not in signers set", i)
     );
+    let base_pk = crate::checked_root_public_key(keystore)?;
+    let mut pk_prime_per_sig = Vec::with_capacity(n_sigs);
+    for offset in &offsets {
+        let derived = base_pk.add_gx(offset);
+        crate::validate_public_key(&derived)?;
+        pk_prime_per_sig.push(derived);
+    }
+
     let mut ch = SecureMessenger::establish(ch, &sid, &signers, i, SessionProtocol::BatchSign)
         .await
         .catch("SecureChannelFailed", "sign_batch")?;
@@ -65,7 +73,7 @@ pub async fn sign_batch(
     let context = signing_context(
         &sid,
         &setup_sid,
-        &keystore.public_key(),
+        &base_pk,
         &signers,
         &msg_hashes,
         &offsets,
@@ -75,11 +83,8 @@ pub async fn sign_batch(
     let item_contexts: Vec<_> = (0..n_sigs).map(|s| per_sig_sid(&context, s)).collect();
 
     // ── Round 0. 本地准备 ────────────────────────────────────────────
-    // 每笔签名一个派生公钥 $\mathrm{pk}'^{(s)} = Y + \nabla x^{(s)}\cdot G$,
-    // 以及对应均摊到本方的偏移 $\nabla x^{(s)} / |S|$.
-    let base_pk = keystore.public_key();
+    // 每笔签名均摊到本方的偏移 $\nabla x^{(s)} / |S|$.
     let n_inv = Scalar::new(n_signers as i64).inv_ct();
-    let pk_prime_per_sig: Vec<Point> = offsets.iter().map(|o| base_pk.add_gx(o)).collect();
     let delta_per_share_per_sig: Vec<Scalar> = offsets.iter().map(|o| o.mul(&n_inv)).collect();
 
     // 每笔签名各自的 $\phi_i^{(s)}$, $r_i^{(s)}$, $R_i^{(s)}$; 共用一个 blind.
@@ -264,13 +269,13 @@ pub async fn sign_batch(
             "InvalidPoint",
             "to_bytes_long must return 65 bytes"
         );
-        let r_x = Scalar::new_from_bytes(&r_long[1..33]);
+        let r_x = crate::dsg::reduce_public_scalar(&r_long[1..33]);
         r_x_per_sig.push(r_x.clone());
 
         let phi_star_s = phi_per_sig[s].add(&sum_psi_to_me_per_sig[s]);
         let mut s_0 = r_x.mul(&sk_per_sig[s].mul(&phi_star_s).add(&sum_v_per_sig[s]));
         let s_1 = r_per_sig[s].mul(&phi_star_s).add(&sum_u_per_sig[s]);
-        let m = Scalar::new_from_bytes(&msg_hashes[s]);
+        let m = crate::dsg::reduce_public_scalar(&msg_hashes[s]);
         s_0 = s_0.add(&m.mul(&phi_per_sig[s]));
         my_parts.push((s_0, s_1));
     }
@@ -324,7 +329,7 @@ pub async fn sign_batch(
         let s_val = sum_s_0.mul(&sum_s_1.inv_ct());
         let r_val = r_x_per_sig[s].clone();
 
-        let m = Scalar::new_from_bytes(&msg_hashes[s]);
+        let m = crate::dsg::reduce_public_scalar(&msg_hashes[s]);
         verify_signature_nonce(&pk_prime_per_sig[s], &m, &r_val, &s_val, &big_r_sum[s])?;
         sigs.push(EcdsaSignature {
             r: r_val,

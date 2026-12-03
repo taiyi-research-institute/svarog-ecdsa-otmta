@@ -8,11 +8,12 @@
 //! exchange lifetime; this private adapter inherits that limitation. Its only
 //! callers must keep every registered destination alive until exchange returns.
 
+use crate::wire_pickle::{self, Limits};
 use curve_abstract::TrMessenger;
 use serde::{Deserialize, Serialize};
 use std::{
-    any::Any,
     collections::{HashMap, HashSet},
+    io::{self, BufRead, Cursor, Read},
 };
 
 // NN uses no static identity keys, so neither peer is authenticated.
@@ -25,6 +26,21 @@ const CHUNK: usize = 48 * 1024;
 // Leave room below the relay's request limit for framing and metadata.
 const MAX_MESSAGE: usize = 120 * 1024 * 1024;
 const MAX_WIRE: usize = 124 * 1024 * 1024;
+const MAX_CIPHERTEXT: usize = 65535;
+
+// One Payload contains only routing metadata and one data chunk.
+const ENVELOPE_LIMITS: Limits = Limits {
+    bytes: MAX_CIPHERTEXT,
+    records: 64,
+    depth: 4,
+    scratch: 256 * 1024,
+};
+const MESSAGE_LIMITS: Limits = Limits {
+    bytes: MAX_MESSAGE,
+    records: 32 * 1024 * 1024,
+    depth: 64,
+    scratch: 2 * 1024 * 1024,
+};
 
 #[derive(Debug)]
 pub(crate) struct SecureError(String);
@@ -73,11 +89,11 @@ struct Peer {
     next_nonce: u64,
     received: HashSet<u64>,
 }
-type Decode = Box<dyn Fn(&[u8], &mut dyn Any) -> Result<(), SecureError> + Send>;
+type Commit = Box<dyn FnOnce()>;
+type Decode = Box<dyn FnOnce(&mut dyn BufRead, Limits) -> Result<Commit, SecureError>>;
 struct Pending {
     addr: Address,
     buf: Box<WireMessage>,
-    out: *mut dyn Any,
     decode: Decode,
 }
 
@@ -101,17 +117,22 @@ unsafe impl<M: TrMessenger> Send for SecureMessenger<M> {}
 #[derive(Clone, Copy)]
 pub(crate) enum SessionProtocol {
     KeyManagement,
+    Reshare,
     SingleSign,
     BatchSign,
+    #[cfg(test)]
+    Previous(&'static [u8]),
 }
 
 impl SessionProtocol {
     fn prologue(self) -> &'static [u8] {
         match self {
-            // Preserve the existing keygen and reshare handshake.
-            Self::KeyManagement => b"svarog-noise-nn-v1",
+            Self::KeyManagement => b"svarog-ecdsa-otmta/keygen/v2",
+            Self::Reshare => b"svarog-ecdsa-otmta/reshare/v3",
             Self::SingleSign => b"svarog-ecdsa-otmta/sign/v2",
             Self::BatchSign => b"svarog-ecdsa-otmta/batch/v2",
+            #[cfg(test)]
+            Self::Previous(prefix) => prefix,
         }
     }
 }
@@ -128,6 +149,13 @@ impl<M: TrMessenger> SecureMessenger<M> {
             return Err(err("invalid secure-session participants or sid"));
         }
         let params: snow::params::NoiseParams = PATTERN.parse().map_err(err)?;
+        // NN authenticates the prologue to the initiator in the second flight.
+        // A public protocol tag in the first flight also lets a new responder
+        // identify old keygen/reshare peers before entering application rounds.
+        let hello = match protocol {
+            SessionProtocol::KeyManagement | SessionProtocol::Reshare => protocol.prologue(),
+            _ => &[],
+        };
         let mut states = HashMap::new();
         let mut first = HashMap::<usize, Vec<u8>>::new();
         let mut second = HashMap::<usize, Vec<u8>>::new();
@@ -160,7 +188,7 @@ impl<M: TrMessenger> SecureMessenger<M> {
         for (&peer, state) in &mut states {
             if me < peer {
                 let mut buf = vec![0; 256];
-                let n = state.write_message(&[], &mut buf).map_err(err)?;
+                let n = state.write_message(hello, &mut buf).map_err(err)?;
                 buf.truncate(n);
                 inner.register_send(&buf, sid, HANDSHAKE_1, me, peer, 0);
             } else {
@@ -177,15 +205,17 @@ impl<M: TrMessenger> SecureMessenger<M> {
             }
         }
         inner.exchange().await.map_err(err)?;
+        let mut incompatible_protocol = false;
         for (&peer, state) in &mut states {
             if me > peer {
                 let mut buf = vec![0; 256];
-                state
+                let n = state
                     .read_message(
                         first.get(&peer).ok_or_else(|| err("missing handshake"))?,
                         &mut buf,
                     )
                     .map_err(err)?;
+                incompatible_protocol |= !hello.is_empty() && &buf[..n] != hello;
                 let n = state.write_message(&[], &mut buf).map_err(err)?;
                 buf.truncate(n);
                 inner.register_send(&buf, sid, HANDSHAKE_2, me, peer, 0);
@@ -202,7 +232,12 @@ impl<M: TrMessenger> SecureMessenger<M> {
                 );
             }
         }
+        // Send the second flight even if a peer used an older protocol. Its
+        // initiator can then reject the mismatched transcript without waiting.
         inner.exchange().await.map_err(err)?;
+        if incompatible_protocol {
+            return Err(err("incompatible key management protocol"));
+        }
         let mut peers = HashMap::new();
         for (peer, mut state) in states {
             if me < peer {
@@ -308,7 +343,11 @@ impl<M: TrMessenger> SecureMessenger<M> {
         }
         Ok(wire)
     }
-    fn open(&mut self, address: &Address, message: &WireMessage) -> Result<Vec<u8>, SecureError> {
+    fn open<'a>(
+        &'a mut self,
+        address: &'a Address,
+        message: WireMessage,
+    ) -> Result<FragmentReader<'a>, SecureError> {
         if !self.valid_sid(&address.sid)
             || (address.dst != 0 && address.dst != self.me)
             || address.src == 0
@@ -323,36 +362,140 @@ impl<M: TrMessenger> SecureMessenger<M> {
         if total == 0 || total > MAX_MESSAGE.div_ceil(CHUNK) {
             return Err(err("invalid fragment count"));
         }
-        let mut parts = Vec::with_capacity(total);
-        for (index, fragment) in message.fragments.iter().enumerate() {
-            if fragment.ciphertext.len() > 65535 || peer.received.contains(&fragment.nonce) {
-                return Err(err("invalid or replayed fragment"));
-            }
-            let mut plain = vec![0; fragment.ciphertext.len()];
-            let n = peer
-                .state
-                .read_message(fragment.nonce, &fragment.ciphertext, &mut plain)
-                .map_err(err)?;
-            plain.truncate(n);
-            let p: Payload = serde_pickle::from_slice(&plain, Default::default()).map_err(err)?;
-            if p.sid != address.sid
-                || p.topic != address.topic
-                || p.src != address.src
-                || p.dst != address.dst
-                || p.seq != address.seq
-                || p.index != index
-                || p.total != total
-                || p.data.len() > CHUNK
-            {
-                return Err(err("fragment context mismatch"));
-            }
-            peer.received.insert(fragment.nonce);
-            parts.extend_from_slice(&p.data);
-            if parts.len() > MAX_MESSAGE {
-                return Err(err("message exceeds limit"));
-            }
+        Ok(FragmentReader {
+            address,
+            peer,
+            total,
+            wire_bytes: 0,
+            data_bytes: 0,
+            fragments: message.fragments.into_iter(),
+            current: Cursor::new(Vec::new()),
+        })
+    }
+
+    async fn exchange_with_limits(&mut self, limits: Limits) -> Result<(), SecureError> {
+        if let Some(e) = &self.error {
+            return Err(err(e));
         }
-        Ok(parts)
+        // If the future is cancelled at the await point, do not reuse a
+        // messenger whose sends, receives, and nonce state may be partial.
+        self.error = Some(err("secure exchange was interrupted"));
+        if let Err(e) = self.inner.exchange().await {
+            self.error = Some(err(e));
+            return Err(err(self.error.as_ref().unwrap()));
+        }
+        if let Err(error) = self.finish_receives(limits) {
+            self.error = Some(error);
+            return Err(err(self.error.as_ref().unwrap()));
+        }
+        self.pending_keys.clear();
+        self.error = None;
+        Ok(())
+    }
+
+    fn finish_receives(&mut self, limits: Limits) -> Result<(), SecureError> {
+        let mut commits = Vec::with_capacity(self.pending.len());
+        for item in std::mem::take(&mut self.pending) {
+            let read = || {
+                let mut input = self.open(&item.addr, *item.buf)?;
+                // decode requires STOP followed by physical EOF on this same stream.
+                (item.decode)(&mut input, limits)
+            };
+            #[cfg(test)]
+            let result = crate::timing_bench::measure_decode(read);
+            #[cfg(not(test))]
+            let result = read();
+            commits.push(result.map_err(|failure| {
+                err(format!(
+                    "receive {} from {}: {failure}",
+                    item.addr.topic, item.addr.src
+                ))
+            })?);
+        }
+        // A late authentication, parsing or budget failure leaves every caller's slot intact.
+        for commit in commits {
+            commit();
+        }
+        Ok(())
+    }
+}
+
+struct FragmentReader<'a> {
+    address: &'a Address,
+    peer: &'a mut Peer,
+    total: usize,
+    wire_bytes: usize,
+    data_bytes: usize,
+    fragments: std::vec::IntoIter<Fragment>,
+    current: Cursor<Vec<u8>>,
+}
+
+impl FragmentReader<'_> {
+    fn decrypt(&mut self, fragment: Fragment) -> io::Result<Vec<u8>> {
+        let bad = io::Error::other;
+        let Fragment { nonce, ciphertext } = fragment;
+        if ciphertext.len() > MAX_CIPHERTEXT || self.peer.received.contains(&nonce) {
+            return Err(bad("invalid or replayed fragment"));
+        }
+        self.wire_bytes += ciphertext.len();
+        if self.wire_bytes > MAX_WIRE {
+            return Err(bad("encrypted message exceeds wire limit"));
+        }
+        let mut plain = vec![0; ciphertext.len()];
+        let n = self
+            .peer
+            .state
+            .read_message(nonce, &ciphertext, &mut plain)
+            .map_err(io::Error::other)?;
+        drop(ciphertext);
+        let p: Payload = wire_pickle::decode(&mut &plain[..n], ENVELOPE_LIMITS)?;
+        let index = self.total - self.fragments.len() - 1;
+        if p.sid != self.address.sid
+            || p.topic != self.address.topic
+            || p.src != self.address.src
+            || p.dst != self.address.dst
+            || p.seq != self.address.seq
+            || p.index != index
+            || p.total != self.total
+            || p.data.len() > CHUNK
+        {
+            return Err(bad("fragment context mismatch"));
+        }
+        self.data_bytes += p.data.len();
+        if self.data_bytes > MAX_MESSAGE {
+            return Err(bad("message exceeds limit"));
+        }
+        self.peer.received.insert(nonce);
+        Ok(p.data)
+    }
+}
+
+impl BufRead for FragmentReader<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        while self.current.position() == self.current.get_ref().len() as u64 {
+            self.current = Cursor::new(Vec::new());
+            let Some(fragment) = self.fragments.next() else {
+                break;
+            };
+            self.current = Cursor::new(self.decrypt(fragment)?);
+        }
+        self.current.fill_buf()
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.current.consume(n);
+    }
+}
+
+impl Read for FragmentReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let mut available = self.fill_buf()?;
+        let n = available.read(out)?;
+        self.consume(n);
+        Ok(n)
     }
 }
 
@@ -457,46 +600,21 @@ impl<M: TrMessenger> TrMessenger for SecureMessenger<M> {
         );
         self.inner
             .register_recv(buf.as_mut(), sid, &route, src, self.me, seq);
-        let decode: Decode = Box::new(|bytes, output| {
-            let obj = output
-                .downcast_mut::<T>()
-                .ok_or_else(|| err("invalid receive type"))?;
-            *obj = serde_pickle::from_slice(bytes, Default::default()).map_err(err)?;
-            Ok(())
+        let dest = out as *mut T;
+        let decode: Decode = Box::new(move |input, limits| {
+            let value: T = wire_pickle::decode(input, limits).map_err(err)?;
+            Ok(Box::new(move || {
+                // Private callers keep every registered destination alive through exchange.
+                unsafe {
+                    *dest = value;
+                }
+            }))
         });
-        self.pending.push(Pending {
-            addr,
-            buf,
-            out: out as *mut T as *mut dyn Any,
-            decode,
-        });
+        self.pending.push(Pending { addr, buf, decode });
         self
     }
     async fn exchange(&mut self) -> Result<(), SecureError> {
-        if let Some(e) = &self.error {
-            return Err(err(e));
-        }
-        // If the future is cancelled at the await point, do not reuse a
-        // messenger whose sends, receives, and nonce state may be partial.
-        self.error = Some(err("secure exchange was interrupted"));
-        if let Err(e) = self.inner.exchange().await {
-            self.error = Some(err(e));
-            return Err(err(self.error.as_ref().unwrap()));
-        }
-        let pending = std::mem::take(&mut self.pending);
-        for item in pending {
-            let result = self.open(&item.addr, &item.buf).and_then(|bytes| {
-                // The private protocol callers retain each destination until this exchange completes.
-                unsafe { (item.decode)(&bytes, &mut *item.out) }
-            });
-            if let Err(e) = result {
-                self.error = Some(e);
-                return Err(err(self.error.as_ref().unwrap()));
-            }
-        }
-        self.pending_keys.clear();
-        self.error = None;
-        Ok(())
+        self.exchange_with_limits(MESSAGE_LIMITS).await
     }
 }
 
@@ -534,27 +652,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signing_handshake_rejects_legacy_protocol() {
+    async fn handshakes_with_previous_protocols() {
         let players = HashSet::from([1, 2]);
-        for protocol in [SessionProtocol::SingleSign, SessionProtocol::BatchSign] {
-            let db = Arc::new(DashMap::new());
-            let (initiator, _) = tokio::join!(
-                SecureMessenger::establish(
-                    ToyMessenger::new(db.clone()),
-                    "upgrade",
-                    &players,
-                    1,
-                    protocol
-                ),
-                SecureMessenger::establish(
-                    ToyMessenger::new(db),
-                    "upgrade",
-                    &players,
-                    2,
-                    SessionProtocol::KeyManagement
-                )
-            );
-            assert!(initiator.is_err());
+        use SessionProtocol::{BatchSign, KeyManagement, Previous, Reshare, SingleSign};
+        // The previous implementations sent an empty first payload. 0.4.4
+        // used the generic v1 prologue for both keygen and reshare.
+        for (current, old_prefix, compatible) in [
+            (KeyManagement, b"svarog-noise-nn-v1".as_slice(), false),
+            (Reshare, b"svarog-noise-nn-v1", false),
+            (Reshare, b"svarog-ecdsa-otmta/reshare/v2", false),
+            (SingleSign, b"svarog-ecdsa-otmta/sign/v2", true),
+            (BatchSign, b"svarog-ecdsa-otmta/batch/v2", true),
+            (SingleSign, b"svarog-noise-nn-v1", false),
+            (BatchSign, b"svarog-noise-nn-v1", false),
+        ] {
+            for current_id in [1, 2] {
+                let db = Arc::new(DashMap::new());
+                let previous_id = 3 - current_id;
+                let (new, old) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    tokio::join!(
+                        SecureMessenger::establish(
+                            ToyMessenger::new(db.clone()),
+                            "upgrade",
+                            &players,
+                            current_id,
+                            current
+                        ),
+                        SecureMessenger::establish(
+                            ToyMessenger::new(db),
+                            "upgrade",
+                            &players,
+                            previous_id,
+                            Previous(old_prefix)
+                        )
+                    )
+                })
+                .await
+                .expect("handshake did not finish");
+                if compatible {
+                    assert!(new.is_ok() && old.is_ok());
+                } else {
+                    let initiator = if current_id == 1 { &new } else { &old };
+                    assert!(initiator.is_err());
+                    if matches!(current, KeyManagement | Reshare) {
+                        assert!(
+                            new.is_err(),
+                            "a new key management peer accepted an old handshake"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -591,6 +738,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cumulative_limits_and_late_failure_leave_receive_slots_untouched() {
+        async fn run(limits: Limits, expect_error: bool) {
+            let (mut sender, mut receiver, _) = pair().await;
+            // Several fragments of ordinary integers. The second fragment must continue
+            // the byte and record counters of the first one.
+            let records = vec![300u16; 40_000];
+            assert!(
+                serde_pickle::to_vec(&records, Default::default())
+                    .unwrap()
+                    .len()
+                    > CHUNK
+            );
+            let mut first = 7u16;
+            let mut second = vec![11u16];
+            sender.register_send(&13u16, "session", "first", 1, 2, 0);
+            sender.register_send(&records, "session", "records", 1, 2, 0);
+            receiver.register_recv(&mut first, "session", "first", 1, 2, 0);
+            receiver.register_recv(&mut second, "session", "records", 1, 2, 0);
+            let (sent, received) =
+                tokio::join!(sender.exchange(), receiver.exchange_with_limits(limits));
+            sent.unwrap();
+            if expect_error {
+                let error = received.unwrap_err().to_string();
+                assert!(error.contains("receive records from 1"), "{error}");
+                assert!(error.contains("budget"), "{error}");
+                assert_eq!(first, 7);
+                assert_eq!(second, [11]);
+                assert!(receiver.exchange().await.is_err());
+            } else {
+                received.unwrap();
+                assert_eq!(first, 13);
+                assert_eq!(second, records);
+            }
+        }
+        tokio::join!(
+            run(
+                Limits {
+                    bytes: CHUNK + 32,
+                    ..MESSAGE_LIMITS
+                },
+                true
+            ),
+            run(
+                Limits {
+                    records: 18_000,
+                    ..MESSAGE_LIMITS
+                },
+                true
+            ),
+            run(MESSAGE_LIMITS, false)
+        );
+    }
+
+    #[tokio::test]
     async fn cancelled_exchange_cannot_be_reused() {
         let (mut a, _b, _) = pair().await;
         let mut output = String::new();
@@ -611,13 +812,18 @@ mod tests {
             seq: 0,
         };
         let wire = a.seal(&addr, 2, b"hello").unwrap();
+        let mut read = |addr: &Address, wire: WireMessage| -> Result<Vec<u8>, SecureError> {
+            let mut bytes = Vec::new();
+            b.open(addr, wire)?.read_to_end(&mut bytes).map_err(err)?;
+            Ok(bytes)
+        };
         let mut tampered = wire.clone();
         tampered.fragments[0].ciphertext[0] ^= 1;
-        assert!(b.open(&addr, &tampered).is_err());
+        assert!(read(&addr, tampered).is_err());
         let mut other = addr.clone();
         other.topic = "other".into();
-        assert!(b.open(&other, &wire).is_err());
-        assert_eq!(b.open(&addr, &wire).unwrap(), b"hello");
-        assert!(b.open(&addr, &wire).is_err());
+        assert!(read(&other, wire.clone()).is_err());
+        assert_eq!(read(&addr, wire.clone()).unwrap(), b"hello");
+        assert!(read(&addr, wire).is_err());
     }
 }

@@ -1,10 +1,11 @@
 [package]
 name = "svarog-ecdsa-otmta"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2024"
 description = "DKLS23 threshold ECDSA with fresh oblivious transfer setup at signing time."
 repository = "https://github.com/taiyi-research-institute/svarog-ecdsa-otmta"
 readme = "README.md"
+exclude = ["/Svarog ECDSA 门限签名漏洞修复队列.md"]
 license = "MIT OR Apache-2.0"
 
 [dependencies]
@@ -25,4 +26,5 @@ svarog-secp256k1 = "0.1.1"
 
 [dev-dependencies]
 dashmap = "6"
+k256 = { version = "0.13.4", default-features = false, features = ["ecdsa"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }

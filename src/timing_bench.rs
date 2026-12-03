@@ -1,5 +1,8 @@
 //! 可复现的 sign 基准；事件通知通信，不含人工轮询延迟或真实网络 RTT。
 //! 用 release 构建，只在显式运行 ignored 测试时执行。
+mod decode_memory;
+pub(crate) use decode_memory::measure_decode;
+
 use std::{any::Any, collections::HashMap, sync::Arc};
 
 use crate::hash::FramedHash;

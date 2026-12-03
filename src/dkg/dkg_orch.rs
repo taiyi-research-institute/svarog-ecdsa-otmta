@@ -1,10 +1,10 @@
 //! DKLS23 DKG 编排层.
 //!
-//! 两轮密钥生成，OT Setup 在每次签名开始时执行。
-//! * Round 1  广播多项式承诺 $\mathrm{Com}(\vec F_i)$ (hash commitment).
+//! 密钥生成共三次交换，OT Setup 在每次签名开始时执行。
+//! * Round 1  广播多项式承诺 $\mathrm{Com}(\vec F_i)$，再由全员核对收到的承诺表摘要。
 //! * Round 2  揭示 $\vec F_i$ 与盲化值, DLog 证明, 点对点发 $f_i(j)$ 份额.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::hash::FramedHash;
 use crate::secure_messenger::{SecureMessenger, SessionProtocol};
@@ -18,7 +18,9 @@ use svarog_lagrange::{Keystore, VerifiableSecretSharing};
 use svarog_secp256k1::{Point, Scalar, Secp256k1};
 
 use super::endemic_ot::{self, EndemicOTMsg1, EndemicOTMsg2, EndemicOTRound1};
-use super::helpers::{DLogProof, dlog_prove_batch, dlog_verify_batch, hash_commitment};
+use super::helpers::{
+    DLogProof, dlog_prove_batch, dlog_verify_batch, hash_commitment, verify_polynomial_commitment,
+};
 use super::softspoken_pprf::{
     PPRFOutput, PPRFReceiverOTSeed, PPRFSenderOTSeed, pprf_build_and_prove, pprf_eval_and_verify,
 };
@@ -32,6 +34,57 @@ use crate::rng::fill_random;
 pub(crate) enum KeygenMode {
     Fresh,
     Reshare { expected_public_key: Point },
+}
+
+/// 每个成员确认自己实际收到的第一轮承诺表；收齐相同摘要后才能揭示份额。
+async fn confirm_keygen_commitments(
+    ch: &mut impl TrMessenger,
+    sid: &str,
+    me: usize,
+    threshold: usize,
+    mode: &KeygenMode,
+    commitments: &BTreeMap<usize, [u8; 32]>,
+) -> Resultat<()> {
+    let mut hash = FramedHash::new(32).unwrap();
+    hash.update(b"dkg/round1/commitment-view");
+    hash.update(match mode {
+        KeygenMode::Fresh => b"keygen",
+        KeygenMode::Reshare { .. } => b"reshare",
+    });
+    hash.update(sid.as_bytes());
+    hash.update(&(threshold as u64).to_be_bytes());
+    hash.update(&(commitments.len() as u64).to_be_bytes());
+    for (&player, commitment) in commitments {
+        hash.update(&(player as u64).to_be_bytes());
+        hash.update(commitment);
+    }
+    let mut digest = [0; 32];
+    hash.finalize_variable(&mut digest).unwrap();
+
+    const TOPIC: &str = "keygen/r1/commitment-view";
+    let confirmation = Some(digest);
+    let mut confirmations: Vec<_> = commitments
+        .keys()
+        .copied()
+        .filter(|&player| player != me)
+        .map(|player| (player, None::<[u8; 32]>))
+        .collect();
+    ch.register_send(&confirmation, sid, TOPIC, me, 0, 0);
+    for (player, received) in &mut confirmations {
+        ch.register_recv(received, sid, TOPIC, *player, 0, 0);
+    }
+    ch.exchange().await.catch(
+        "FailedToExchangeMpcMessages",
+        "At keygen commitment confirmation",
+    )?;
+    for (player, received) in confirmations {
+        assert_throw!(
+            received == confirmation,
+            "InconsistentKeygenCommitments",
+            format!("keygen: player {player} did not confirm the local commitment list")
+        );
+    }
+    Ok(())
 }
 
 /// DKLS23 keygen 主流程.
@@ -109,7 +162,7 @@ pub(crate) async fn keygen_inner(
     };
     let my_com0 = hash_commitment(&sid, i, &my_polycom, &my_com0_blind);
 
-    let mut our_com0: HashMap<usize, [u8; 32]> = HashMap::new();
+    let mut our_com0 = BTreeMap::new();
     our_com0.insert(i, my_com0);
     for &j in &others {
         our_com0.insert(j, [0u8; 32]);
@@ -123,6 +176,7 @@ pub(crate) async fn keygen_inner(
     ch.exchange()
         .await
         .catch("FailedToExchangeMpcMessages", "At keygen Round 1")?;
+    confirm_keygen_commitments(&mut ch, &sid, i, th, &mode, &our_com0).await?;
 
     // [Round 2] DLog 证明: 自己知晓多项式的每个系数.
     let my_dlog_proofs = dlog_prove_batch(&sid, i, &polycoeff_i, &my_polycom);
@@ -164,17 +218,20 @@ pub(crate) async fn keygen_inner(
     let mut my_lagrange_shares_j: HashMap<usize, Scalar> = HashMap::new();
 
     for &j in &others {
-        let expected = hash_commitment(&sid, j, &others_polycom[&j], &others_com0_blind[&j]);
-        assert_throw!(
-            expected == our_com0[&j],
-            "InvalidCommitment",
-            format!("keygen: commitment mismatch for player {}", j)
-        );
+        let coefficients = &others_polycom[&j];
+        verify_polynomial_commitment(
+            &sid,
+            j,
+            th,
+            coefficients,
+            &others_com0_blind[&j],
+            &our_com0[&j],
+        )?;
 
         // Reshare 允许 $F_j(0) = \mathcal{O}$ — 对应 lost-share / 新加入方
         // $s_j^{(0)} = 0$ 的合法情形; 非常数系数仍需非平凡.
         let skip_constant = matches!(mode, KeygenMode::Reshare { .. });
-        for (k, pt) in others_polycom[&j].iter().enumerate() {
+        for (k, pt) in coefficients.iter().enumerate() {
             if skip_constant && k == 0 {
                 continue;
             }
@@ -186,29 +243,27 @@ pub(crate) async fn keygen_inner(
         }
 
         // [Round 2] DLog 验证: 对手确实知晓他的多项式的每个系数.
-        dlog_verify_batch(&sid, j, &others_dlog[&j], &others_polycom[&j])?;
+        dlog_verify_batch(&sid, j, &others_dlog[&j], coefficients)?;
 
-        vss_scheme.insert(j, others_polycom[&j].clone());
+        vss_scheme.insert(j, coefficients.clone());
         my_lagrange_shares_j.insert(j, others_polyeval[&j].clone());
     }
 
-    // [Round 2] Feldman VSS 验证: $f_j(i) \cdot G \stackrel{?}{=} F_j(i)$.
-    Secp256k1::verify_fj_at_i(i, &my_lagrange_shares_j, &vss_scheme)?;
-
-    // [Round 2] 计算自身秘密份额 $x_i = f_i(i) + \sum_{j \neq i} f_j(i)$.
-    let mut xi_scalar = my_polyeval_at_j[&i].clone();
-    for fji in my_lagrange_shares_j.values() {
-        xi_scalar = xi_scalar.add(fji);
-    }
-
-    let keystore = Keystore {
+    let mut keystore = Keystore {
         i,
         ui: ui_scalar.to_int(),
-        xi: xi_scalar,
+        xi: my_polyeval_at_j[&i].clone(),
         vss_scheme,
         chain_code,
         aux: vec![],
     };
+    let public_key = crate::checked_root_public_key(&keystore)?;
+
+    // 验证各方份额后，合计本方的秘密份额。
+    Secp256k1::verify_fj_at_i(i, &my_lagrange_shares_j, &keystore.vss_scheme)?;
+    for fji in my_lagrange_shares_j.values() {
+        keystore.xi = keystore.xi.add(fji);
+    }
 
     // Reshare: 全员聚合后比对预期公钥. 任一方乱填 $s_j^{(0)}$ 都会在这里暴露.
     if let KeygenMode::Reshare {
@@ -216,7 +271,7 @@ pub(crate) async fn keygen_inner(
     } = &mode
     {
         assert_throw!(
-            &keystore.public_key() == expected_public_key,
+            &public_key == expected_public_key,
             "InvalidKeyRefresh",
             "reshare: aggregated public key does not match expected"
         );
@@ -237,7 +292,7 @@ pub(crate) async fn keygen_inner(
             recovered = recovered.add(&xj_com.mul_x(&lambda_j));
         }
         assert_throw!(
-            recovered == keystore.public_key(),
+            recovered == public_key,
             "PublicKeyRecoveryMismatch",
             "keygen: two local derivations of the public key disagree (likely a Lagrange / VSS implementation bug)"
         );
@@ -570,6 +625,125 @@ fn ot_setup_digest(
     let mut out = [0; 32];
     h.finalize_variable(&mut out).unwrap();
     out
+}
+
+#[cfg(test)]
+mod keygen_tests {
+    use super::*;
+    use crate::toy_messenger::ToyMessenger;
+    use dashmap::DashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn keygen_rejects_an_identity_group_public_key() {
+        let db = Arc::new(DashMap::new());
+        let players = HashSet::from([1, 2]);
+        let sid = "identity-aggregate";
+        let member = |i, contribution: i32| {
+            keygen(
+                ToyMessenger::new(db.clone()),
+                sid.into(),
+                players.clone(),
+                i,
+                2,
+                Some(contribution.into()),
+                None,
+            )
+        };
+        let (left, right) = tokio::join!(member(1, 7), member(2, -7));
+        for result in [left, right] {
+            assert_eq!(result.err().unwrap().get_name(), "InvalidPublicKey");
+        }
+    }
+
+    #[tokio::test]
+    async fn keygen_rejects_inconsistent_thresholds() {
+        let db = Arc::new(DashMap::new());
+        let players = HashSet::from([1, 2]);
+        let sid = "inconsistent-thresholds";
+        let left = ToyMessenger::new(db.clone());
+        let right = ToyMessenger::new(db);
+        let rounds = [left.round_counter(), right.round_counter()];
+        let (first, second) = tokio::join!(
+            keygen(left, sid.into(), players.clone(), 1, 1, None, None),
+            keygen(right, sid.into(), players, 2, 2, None, None),
+        );
+        for (result, rounds) in [first, second].into_iter().zip(rounds) {
+            let error = result
+                .err()
+                .expect("each party must reject the other's threshold");
+            assert_eq!(error.get_name(), "InconsistentKeygenCommitments");
+            // 两轮握手、承诺、确认；进入份额揭示会多一次交换。
+            assert_eq!(rounds.load(Ordering::Relaxed), 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn all_parties_reject_commitments_with_different_linear_coefficients() {
+        let db = Arc::new(DashMap::new());
+        let sid = "different-linear-coefficients";
+        let constant = Point::new_gx(&Scalar::new(5));
+        let mut handles = Vec::new();
+        for (me, slope) in [(1, 7), (2, 11), (3, 7)] {
+            let coefficients = [constant, Point::new_gx(&Scalar::new(slope))];
+            let third = hash_commitment(sid, 3, &coefficients, &[0x33; 32]);
+            let commitments = BTreeMap::from([(1, [0x11; 32]), (2, [0x22; 32]), (3, third)]);
+            let mut ch = ToyMessenger::new(db.clone());
+            handles.push(tokio::spawn(async move {
+                confirm_keygen_commitments(&mut ch, sid, me, 2, &KeygenMode::Fresh, &commitments)
+                    .await
+            }));
+        }
+        for handle in handles {
+            let result = tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("all parties must finish the confirmation exchange")
+                .unwrap();
+            assert_eq!(
+                result.unwrap_err().get_name(),
+                "InconsistentKeygenCommitments"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmation_waits_for_every_party() {
+        let db = Arc::new(DashMap::new());
+        let commitments = BTreeMap::from([(1, [1; 32]), (2, [2; 32]), (3, [3; 32])]);
+        let confirm = |me| {
+            let mut ch = ToyMessenger::new(db.clone());
+            let commitments = &commitments;
+            async move {
+                confirm_keygen_commitments(
+                    &mut ch,
+                    "late-confirmation",
+                    me,
+                    2,
+                    &KeygenMode::Fresh,
+                    commitments,
+                )
+                .await
+            }
+        };
+        let first = confirm(1);
+        let second = confirm(2);
+        tokio::pin!(first, second);
+        tokio::select! {
+            _ = &mut first => panic!("party 1 finished without party 3"),
+            _ = &mut second => panic!("party 2 finished without party 3"),
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+        }
+        let (first, second, third) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(first, second, confirm(3))
+        })
+        .await
+        .expect("confirmation should finish once party 3 joins");
+        for result in [first, second, third] {
+            result.unwrap();
+        }
+    }
 }
 
 #[cfg(test)]

@@ -79,6 +79,7 @@ pub fn pprf_eval_and_verify(
     pprf_output: &PPRFOutput,
     receiver_seed: &mut PPRFReceiverOTSeed,
 ) -> Resultat<()> {
+    pprf_output.validate_shape()?;
     for j in 0..NUM_TREES {
         let pprf_j = &pprf_output.trees[j];
 
@@ -207,6 +208,33 @@ pub struct PPRFOutput {
     pub trees: Vec<PPRF>,
 }
 
+impl PPRFOutput {
+    fn validate_shape(&self) -> Resultat<()> {
+        assert_throw!(
+            self.trees.len() == NUM_TREES,
+            "InvalidPPRFShape",
+            format!("expected {NUM_TREES} PPRF trees, got {}", self.trees.len())
+        );
+        for (j, tree) in self.trees.iter().enumerate() {
+            for (side, corrections) in [("left", &tree.t_left), ("right", &tree.t_right)] {
+                assert_throw!(
+                    corrections.len() == SOFT_SPOKEN_K - 1
+                        && corrections.iter().all(|c| c.len() == LAMBDA_C_BYTES),
+                    "InvalidPPRFShape",
+                    format!("invalid {side} correction lengths at tree {j}")
+                );
+            }
+            assert_throw!(
+                tree.tilde_t.len() == 2 * LAMBDA_C_BYTES
+                    && tree.tilde_s.len() == 2 * LAMBDA_C_BYTES,
+                "InvalidPPRFShape",
+                format!("invalid proof lengths at tree {j}")
+            );
+        }
+        Ok(())
+    }
+}
+
 impl Default for PPRFOutput {
     fn default() -> Self {
         Self {
@@ -326,12 +354,7 @@ mod tests {
     use super::*;
     use crate::dkg::endemic_ot::{self, EndemicOTMsg1, EndemicOTMsg2};
 
-    /// 端到端正确性: Sender 构造的 PPRF 树能被 Receiver 正确打开 (除打孔叶子之外),
-    /// 且 Receiver 的已知叶子等于 Sender 的对应叶子.
-    #[test]
-    fn test_pprf_correctness() {
-        let sid = "test-pprf-session";
-
+    fn honest_setup(sid: &str) -> (EndemicOTReceiverOutput, PPRFSenderOTSeed, PPRFOutput) {
         // First run base OT to get matched (SenderOutput, ReceiverOutput).
         let mut msg1 = EndemicOTMsg1::default();
         let receiver = endemic_ot::round1(sid, &mut msg1);
@@ -343,7 +366,15 @@ mod tests {
         let mut sender_seed = PPRFSenderOTSeed::default();
         let mut pprf_out = PPRFOutput::default();
         pprf_build_and_prove(sid, &sender_base, &mut sender_seed, &mut pprf_out);
+        (receiver_base, sender_seed, pprf_out)
+    }
 
+    /// 端到端正确性: Sender 构造的 PPRF 树能被 Receiver 正确打开 (除打孔叶子之外),
+    /// 且 Receiver 的已知叶子等于 Sender 的对应叶子.
+    #[test]
+    fn test_pprf_correctness() {
+        let sid = "test-pprf-session";
+        let (receiver_base, sender_seed, pprf_out) = honest_setup(sid);
         // Evaluate as Receiver.
         let mut receiver_seed = PPRFReceiverOTSeed::default();
         pprf_eval_and_verify(sid, &receiver_base, &pprf_out, &mut receiver_seed).unwrap();
@@ -362,5 +393,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn malformed_shapes_are_rejected_before_seed_writes() {
+        // Check both length boundaries independently for each variable-length field.
+        fn check_sizes<T: Default>(
+            valid: &PPRFOutput,
+            select: impl Fn(&mut PPRFOutput) -> &mut Vec<T>,
+            check: &impl Fn(&PPRFOutput),
+        ) {
+            for delta in [-1, 1] {
+                let mut message = valid.clone();
+                let field = select(&mut message);
+                field.resize_with(field.len().checked_add_signed(delta).unwrap(), T::default);
+                check(&message);
+            }
+        }
+
+        let sid = "test-pprf-shape";
+        let (base, _, valid) = honest_setup(sid);
+        let last = NUM_TREES - 1;
+        let layer = SOFT_SPOKEN_K - 2;
+        let mut initial = PPRFReceiverOTSeed::default();
+        initial.random_choices.fill(u8::MAX);
+        let check = |message: &PPRFOutput| {
+            let mut output = initial.clone();
+            let error = pprf_eval_and_verify(sid, &base, message, &mut output).unwrap_err();
+            assert_eq!(error.get_name(), "InvalidPPRFShape");
+            assert_eq!(output.random_choices, initial.random_choices);
+            assert_eq!(output.otp_dec_keys, initial.otp_dec_keys);
+            assert_eq!(output.setup_digest, initial.setup_digest);
+        };
+        check_sizes(&valid, |m| &mut m.trees, &check);
+        check_sizes(&valid, |m| &mut m.trees[last].t_left, &check);
+        check_sizes(&valid, |m| &mut m.trees[last].t_right, &check);
+        check_sizes(&valid, |m| &mut m.trees[last].t_left[layer], &check);
+        check_sizes(&valid, |m| &mut m.trees[last].t_right[layer], &check);
+        check_sizes(&valid, |m| &mut m.trees[last].tilde_s, &check);
+        check_sizes(&valid, |m| &mut m.trees[last].tilde_t, &check);
+    }
+
+    #[test]
+    fn well_shaped_message_still_requires_a_valid_proof() {
+        let sid = "test-pprf-proof";
+        let (base, _, mut message) = honest_setup(sid);
+        message.trees[0].tilde_s[0] ^= 1;
+        let mut output = PPRFReceiverOTSeed::default();
+        let error = pprf_eval_and_verify(sid, &base, &message, &mut output).unwrap_err();
+        assert_eq!(error.get_name(), "InvalidPPRFProof");
     }
 }

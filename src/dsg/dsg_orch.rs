@@ -45,6 +45,10 @@ pub async fn sign(
         "NotASigner",
         format!("party {} not in signers set", i)
     );
+    let base_pk = crate::checked_root_public_key(keystore)?;
+    let pk_prime = base_pk.add_gx(&offset);
+    crate::validate_public_key(&pk_prime)?;
+
     let mut ch = SecureMessenger::establish(ch, &sid, &signers, i, SessionProtocol::SingleSign)
         .await
         .catch("SecureChannelFailed", "sign")?;
@@ -56,7 +60,7 @@ pub async fn sign(
     let context = signing_context(
         &sid,
         &aux.keygen_sid,
-        &keystore.public_key(),
+        &base_pk,
         &signers,
         &[msg_hash],
         std::slice::from_ref(&offset),
@@ -64,7 +68,6 @@ pub async fn sign(
     );
 
     // Round 0. 本地准备. 把派生私钥偏移量 `offset` 平摊到每个签名者.
-    let pk_prime = keystore.public_key().add_gx(&offset);
     let n_inv = Scalar::new(n_signers as i64).inv_ct();
     let delta_per_share = offset.mul(&n_inv); // 平摊诀窍在此.
 
@@ -267,7 +270,7 @@ pub async fn sign(
         "InvalidPoint",
         "to_bytes_long must return 65 bytes"
     );
-    let r_x = Scalar::new_from_bytes(&r_long[1..33]);
+    let r_x = super::reduce_public_scalar(&r_long[1..33]);
 
     // Φ_i = φ_i + Σ_{j≠i} ψ_{j->i} (`notes/09` Step S2).
     let phi_star = phi_i.add(&sum_psi_to_me);
@@ -277,7 +280,7 @@ pub async fn sign(
     let s_1 = r_i.mul(&phi_star).add(&sum_u);
 
     // 消息绑定.
-    let m = Scalar::new_from_bytes(&msg_hash);
+    let m = super::reduce_public_scalar(&msg_hash);
     s_0 = s_0.add(&m.mul(&phi_i));
 
     // ── Round 3: 广播部分签名 (s_0, s_1), 聚合 s = Σs_0 / Σs_1 ───────
@@ -395,6 +398,53 @@ mod tests {
     use dashmap::DashMap;
     use std::sync::Arc;
 
+    #[tokio::test]
+    async fn invalid_root_or_child_aborts_single_and_batch_before_handshake() {
+        let signers = HashSet::from([1, 2]);
+        let scalar = Scalar::new(5);
+        let key = Point::new_gx(&scalar);
+        for (root, offset) in [(Point::default(), scalar.clone()), (key, scalar.neg())] {
+            let ks = Keystore {
+                i: 1,
+                vss_scheme: HashMap::from([(1, vec![root])]),
+                ..Default::default()
+            };
+            let single = ToyMessenger::new(Arc::new(DashMap::new()));
+            let batch = ToyMessenger::new(Arc::new(DashMap::new()));
+            let rounds = [single.round_counter(), batch.round_counter()];
+            let checks = async {
+                tokio::join!(
+                    sign(
+                        single,
+                        "single".into(),
+                        signers.clone(),
+                        &ks,
+                        offset.clone(),
+                        [1; 32]
+                    ),
+                    crate::sign_batch(
+                        batch,
+                        "batch".into(),
+                        signers.clone(),
+                        &ks,
+                        vec![Scalar::default(), offset.clone()],
+                        vec![[1; 32], [2; 32]]
+                    )
+                )
+            };
+            let (single, batch) = tokio::time::timeout(std::time::Duration::from_secs(5), checks)
+                .await
+                .expect("invalid keys must be rejected locally");
+            for (error, count) in [single.unwrap_err(), batch.unwrap_err()]
+                .into_iter()
+                .zip(rounds)
+            {
+                assert_eq!(error.get_name(), "InvalidPublicKey");
+                assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 0);
+            }
+        }
+    }
+
     async fn run_dkg(n: usize, th: usize) -> Vec<Keystore<Secp256k1>> {
         let players: HashSet<usize> = (1..=n).collect();
         let db = Arc::new(DashMap::new());
@@ -450,15 +500,14 @@ mod tests {
         }
     }
 
-    async fn run_sign(keystores: Vec<Keystore<Secp256k1>>, signers: HashSet<usize>) {
+    async fn run_sign(sid: &str, keystores: Vec<Keystore<Secp256k1>>, signers: HashSet<usize>) {
         let db = Arc::new(DashMap::new());
         let msg = [0xA5u8; 32];
-        let sid = "sign-sid".to_string();
         let mut handles = Vec::new();
         for ks in keystores.into_iter().filter(|k| signers.contains(&k.i)) {
             let dbi = db.clone();
             let signers_i = signers.clone();
-            let sid_i = sid.clone();
+            let sid_i = sid.to_owned();
             let h = tokio::spawn(async move {
                 let ch = ToyMessenger::new(dbi);
                 let rounds = ch.round_counter();
@@ -488,20 +537,27 @@ mod tests {
     async fn test_sign_2_of_2() {
         let keystores = run_dkg(2, 2).await;
         let signers: HashSet<usize> = [1usize, 2].iter().copied().collect();
-        run_sign(keystores, signers).await;
+        run_sign("sign-2-of-2", keystores, signers).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn test_sign_2_of_3() {
         let keystores = run_dkg(3, 2).await;
-        let signers: HashSet<usize> = [1usize, 3].iter().copied().collect();
-        run_sign(keystores, signers).await;
+        let expected_pk = keystores[0].public_key();
+        for ks in &keystores[1..] {
+            assert_eq!(ks.public_key(), expected_pk);
+            assert_eq!(ks.vss_scheme, keystores[0].vss_scheme);
+        }
+        for pair in [[1, 2], [1, 3], [2, 3]] {
+            let sid = format!("sign-2-of-3-{}-{}", pair[0], pair[1]);
+            run_sign(&sid, keystores.clone(), HashSet::from(pair)).await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn test_sign_3_of_3() {
         let keystores = run_dkg(3, 3).await;
         let signers: HashSet<usize> = [1usize, 2, 3].iter().copied().collect();
-        run_sign(keystores, signers).await;
+        run_sign("sign-3-of-3", keystores, signers).await;
     }
 }

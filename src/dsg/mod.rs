@@ -22,3 +22,14 @@ pub(crate) mod softspoken_ot;
 
 mod dsg_orch;
 pub use dsg_orch::*;
+
+/// 预哈希和 nonce 横坐标都是公开的大端整数。先取模，让锁定的
+/// svarog-secp256k1 0.1.1 只接收小于群阶的规范值。
+pub(crate) fn reduce_public_scalar(bytes: &[u8]) -> svarog_secp256k1::Scalar {
+    use curve_abstract::TrScalar;
+    use rug::{Integer, integer::Order};
+    svarog_secp256k1::Scalar::new_from_int(Integer::from_digits(bytes, Order::Msf))
+}
+
+#[cfg(test)]
+mod prehash_tests;

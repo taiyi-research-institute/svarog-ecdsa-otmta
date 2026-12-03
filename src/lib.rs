@@ -13,6 +13,7 @@ mod hash;
 
 mod rng;
 mod secure_messenger;
+mod wire_pickle;
 
 #[cfg(test)]
 mod toy_messenger;
@@ -28,6 +29,30 @@ pub use dsg_batch::*;
 
 mod reshare;
 pub use reshare::*;
+
+/// 在导入或使用 ECDSA 公钥时调用。无穷远点不能作为签名公钥。
+pub fn validate_public_key(key: &svarog_secp256k1::Point) -> erreur::Resultat<()> {
+    use curve_abstract::TrCurve;
+    erreur::assert_throw!(
+        key != svarog_secp256k1::Secp256k1::identity(),
+        "InvalidPublicKey",
+        "ECDSA public key is the point at infinity"
+    );
+    Ok(())
+}
+
+fn checked_root_public_key(
+    keystore: &svarog_lagrange::Keystore<svarog_secp256k1::Secp256k1>,
+) -> erreur::Resultat<svarog_secp256k1::Point> {
+    erreur::assert_throw!(
+        keystore.vss_scheme.values().all(|row| !row.is_empty()),
+        "InvalidPublicKey",
+        "cannot compute the public key without each member's constant commitment"
+    );
+    let key = keystore.public_key();
+    validate_public_key(&key)?;
+    Ok(key)
+}
 
 #[cfg(test)]
 mod timing_bench;

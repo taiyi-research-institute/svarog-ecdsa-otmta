@@ -139,6 +139,7 @@ pub(crate) fn verify_signature_nonce(
     nonce: &Point,
 ) -> erreur::Resultat<()> {
     use erreur::*;
+    crate::validate_public_key(pk)?;
     assert_throw!(
         *s != Scalar::default() && *r != Scalar::default() && *nonce != Point::default(),
         "InvalidSignature",
@@ -189,6 +190,8 @@ mod patch_tests {
         let r = Scalar::new_from_bytes(&nonce.to_bytes_long()[1..33]);
         let s = m.add(&r.mul(&x)).mul(&k.inv_ct());
         assert!(verify_signature_nonce(&pk, &m, &r, &s, &nonce).is_ok());
+        let error = verify_signature_nonce(&Point::default(), &m, &r, &s, &nonce).unwrap_err();
+        assert_eq!(error.get_name(), "InvalidPublicKey");
         assert!(verify_signature_nonce(&pk, &m, &r, &s.neg(), &nonce).is_err());
         assert!(verify_signature_nonce(&pk, &m, &r, &Scalar::default(), &nonce).is_err());
         assert!(verify_signature_nonce(&pk, &m, &Scalar::default(), &s, &nonce).is_err());

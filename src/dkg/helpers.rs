@@ -1,8 +1,8 @@
 //! DKG 阶段使用的小工具:
 //! * `hash_commitment`: 对参与方 $i$ 的多项式承诺 + blind 做 Blake2b 摘要,
-//!   用作 Round 0 的 hash-commitment (先承诺后揭示).
+//!   用作第一轮的哈希承诺，全员确认承诺表后在第二轮揭示。
 //! * Schnorr DLog 批量证明 (Fiat-Shamir): 对每个多项式承诺系数 $A_k = a_k G$,
-//!   证明知道离散对数 $a_k$. 用于 keygen Round 1.
+//!   证明知道离散对数 $a_k$，用于建钥第二轮。
 //!
 //! 这两个工具是 DKG 的"防作弊砖块", 笔记中没单独成章, 是工程添加.
 
@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use svarog_secp256k1::{Point, Scalar, Secp256k1};
 
 /// 对参与方 $i$ 的多项式承诺向量 $(A_0, \ldots, A_t)$ + 盲化项 `blind_i`
-/// 计算 Blake2b-256 哈希承诺. Round 0 广播 `hash_commitment(...)`,
-/// Round 1 揭示原像, 接收方按相同方式重算并比对.
+/// 计算 Blake2b-256 哈希承诺。第一轮广播并确认承诺表，
+/// 第二轮揭示原像，接收方重算并比对。
 pub(crate) fn hash_commitment(
     sid: &str,
     i: usize,
@@ -34,6 +34,30 @@ pub(crate) fn hash_commitment(
     let mut out = [0u8; 32];
     h.finalize_variable(&mut out).unwrap();
     out
+}
+
+pub(super) fn verify_polynomial_commitment(
+    sid: &str,
+    party_id: usize,
+    threshold: usize,
+    coefficients: &[Point],
+    blind: &[u8; 32],
+    commitment: &[u8; 32],
+) -> Resultat<()> {
+    let count = coefficients.len();
+    assert_throw!(
+        count == threshold,
+        "PolynomialCommitmentCountMismatch",
+        format!(
+            "keygen: expected {threshold} coefficient commitments from player {party_id}, got {count}"
+        )
+    );
+    assert_throw!(
+        hash_commitment(sid, party_id, coefficients, blind) == *commitment,
+        "InvalidCommitment",
+        format!("keygen: commitment mismatch for player {party_id}")
+    );
+    Ok(())
 }
 
 // ── Schnorr DLog 证明 (Fiat-Shamir 用 Blake2b) ──
@@ -121,4 +145,38 @@ pub(crate) fn dlog_verify_batch(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polynomial_commitment_count_must_match_threshold() {
+        let sid = "commitment-count";
+        let party_id = 1;
+        let threshold = 2;
+        let blind = [0; 32];
+        let points = [*Secp256k1::generator(); 3];
+        for count in 0..=points.len() {
+            let coefficients = &points[..count];
+            let commitment = hash_commitment(sid, party_id, coefficients, &blind);
+            let result = verify_polynomial_commitment(
+                sid,
+                party_id,
+                threshold,
+                coefficients,
+                &blind,
+                &commitment,
+            );
+            if count == threshold {
+                result.unwrap();
+            } else {
+                assert_eq!(
+                    result.unwrap_err().get_name(),
+                    "PolynomialCommitmentCountMismatch"
+                );
+            }
+        }
+    }
 }
