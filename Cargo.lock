@@ -948,12 +948,13 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "svarog-ecdsa-otmta"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "blake2",
  "curve-abstract",
  "dashmap",
  "erreur",
+ "hmac",
  "k256",
  "rand 0.10.1",
  "rug",
@@ -962,8 +963,10 @@ dependencies = [
  "serde_bytes",
  "sha2",
  "snow",
+ "subtle",
  "svarog-lagrange",
  "svarog-secp256k1",
+ "svarog-secp256k1-sys",
  "tokio",
 ]
 

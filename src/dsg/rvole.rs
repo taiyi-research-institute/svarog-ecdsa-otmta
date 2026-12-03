@@ -10,10 +10,12 @@ use erreur::*;
 use serde::{Deserialize, Serialize};
 
 use curve_abstract::TrScalar;
+use k256::{Scalar as FieldScalar, U256, elliptic_curve::ops::Reduce};
+use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use svarog_secp256k1::Scalar;
 
 use super::softspoken_ot::{
-    BSIZE, KAPPA_BYTES, L, L_BYTES, SSReceiverKeys, SSSenderKeys, expand_seed,
+    BSIZE, KAPPA_BYTES, L, L_BYTES, SSReceiverKeys, SSSenderKeys, expand_seed, seed_cell,
 };
 use crate::rng::fill_random;
 
@@ -25,14 +27,8 @@ pub fn rvole_round1(sid: &str) -> (Vec<u8>, Scalar) {
 
     // b = <g, β> (`notes/misc-gadget.md`).
     let gadget = generate_gadget_vec(sid);
-    let mut b = Scalar::default();
-    for (i, gv) in gadget.iter().enumerate() {
-        if extract_bit(&beta, i) == 1 {
-            b = b.add(gv);
-        }
-    }
-
-    (beta, b)
+    let b = gadget_mask(&gadget, &beta);
+    (beta, crate::hash::protocol_scalar(b))
 }
 
 /// Sender 计算自己的加法份额 $z_a$,
@@ -158,87 +154,61 @@ pub fn rvole_round3(
     );
     let theta = theta_table(sid, &recv_out.transcript, &output.a_tilde);
 
-    let keys: Vec<Vec<Vec<u8>>> = (0..NUM_CHOICES)
-        .map(|j| expand_seed(sid, j, &recv_out.keys_chosen[j], OT_WIDTH))
+    let theta: Vec<[FieldScalar; BSIZE]> = theta
+        .iter()
+        .map(|row| std::array::from_fn(|i| field_scalar(&row[i].to_bytes())))
         .collect();
-
-    let mut d_biz: Vec<Vec<Scalar>> = (0..NUM_CHOICES)
-        .map(|_| (0..BSIZE).map(|_| Scalar::default()).collect())
-        .collect();
-    let mut d_hat: Vec<Vec<Scalar>> = (0..NUM_CHOICES)
-        .map(|_| (0..NUM_CHECKS).map(|_| Scalar::default()).collect())
-        .collect();
-
-    // 演算一下可知, 对第 j OT 槽位第 i 负载,
-    // $$ D_{j,i} = \alpha^0_{j,i} + \beta_j \cdot x_{a,i} $$.
-    for j in 0..NUM_CHOICES {
-        let bit = extract_bit(beta, j);
-        for i in 0..BSIZE {
-            let opt0 = Scalar::new_from_bytes(&keys[j][i]);
-            let opt1 = opt0.add(&Scalar::new_from_bytes(&output.a_tilde[j][i]));
-            d_biz[j][i] = if bit == 1 { opt1 } else { opt0 };
-        }
-        for k in 0..NUM_CHECKS {
-            let opt0 = Scalar::new_from_bytes(&keys[j][BSIZE + k]);
-            let opt1 = opt0.add(&Scalar::new_from_bytes(&output.a_tilde[j][BSIZE + k]));
-            d_hat[j][k] = if bit == 1 { opt1 } else { opt0 };
-        }
-    }
-
-    // Receiver 重算校验值的摘要，并与 Sender 的 sigma 比较。
-
+    let gadget = generate_gadget_vec(sid);
+    let mut d = [FieldScalar::ZERO; BSIZE];
     let mut sigma = crate::hash::FramedHash::new(64).unwrap();
-
     sigma.update(b"dsg/rvole/sigma");
     sigma.update(sid.as_bytes());
     sigma.update(&(NUM_CHOICES as u64).to_be_bytes());
     sigma.update(&(NUM_CHECKS as u64).to_be_bytes());
 
+    let mut key_cells_ok = Choice::from(1u8);
     for j in 0..NUM_CHOICES {
-        let bit = extract_bit(beta, j);
+        let bit = Choice::from(extract_bit(beta, j));
+        // D = alpha_selected + beta_j * correction, for every column.
+        let row: [FieldScalar; OT_WIDTH] = std::array::from_fn(|i| {
+            let candidates = seed_cell(sid, j, &recv_out.keys_chosen[j], OT_WIDTH, i).first_pair();
+            key_cells_ok &= candidates.is_some();
+            let base = candidates.unwrap_or(FieldScalar::ZERO);
+            let corrected = base + field_scalar(&output.a_tilde[j][i]);
+            FieldScalar::conditional_select(&base, &corrected, bit)
+        });
         for k in 0..NUM_CHECKS {
-            let mut v = d_hat[j][k].clone();
+            let mut v = row[BSIZE + k];
             for i in 0..BSIZE {
-                v = v.add(&theta[k][i].mul(&d_biz[j][i]));
+                v += theta[k][i] * row[i];
             }
-            // bit=1 时减去 Sender 揭示的 η_k, 抹去随机化.
-            if bit == 1 {
-                v = v.sub(&Scalar::new_from_bytes(&output.eta[k]));
-            }
-            sigma.update(&v.to_bytes());
+            let unmasked = v - field_scalar(&output.eta[k]);
+            sigma.update(&FieldScalar::conditional_select(&v, &unmasked, bit).to_bytes());
+        }
+        let weight = field_scalar(&gadget[j].to_bytes());
+        for i in 0..BSIZE {
+            d[i] += weight * row[i];
         }
     }
 
     let mut mu_prime = [0u8; 64];
     sigma.finalize_variable(&mut mu_prime).unwrap();
+    verify_response(key_cells_ok, &mu_prime, &output.sigma)?;
 
+    // Only commit the chosen-input conversion after validating the transcript.
+    let b = gadget_mask(&gadget, beta);
+    Ok(std::array::from_fn(|i| {
+        crate::hash::protocol_scalar(d[i] + b * field_scalar(&output.delta[i]))
+    }))
+}
+
+fn verify_response(key_cells_ok: Choice, calculated: &[u8; 64], received: &[u8]) -> Resultat<()> {
     assert_throw!(
-        mu_prime[..] == output.sigma[..],
+        bool::from(key_cells_ok & calculated[..].ct_eq(received)),
         "RVOLEMuCheckFailed",
-        "rvole receiver: mu hash mismatch"
+        "rvole receiver: response check failed"
     );
-
-    // d[i] = <g, d_dot[..][i]>: 收尾内积.
-    let gadget = generate_gadget_vec(sid);
-    let mut d = [Scalar::default(), Scalar::default()];
-    for i in 0..BSIZE {
-        let mut acc = Scalar::default();
-        for j in 0..NUM_CHOICES {
-            acc = acc.add(&gadget[j].mul(&d_biz[j][i]));
-        }
-        d[i] = acc;
-    }
-    // 校验已通过，才把随机 VOLE 转成指定输入；状态被消费，不能重复转换。
-    let mut b = Scalar::default();
-    for (j, g) in gadget.iter().enumerate() {
-        if extract_bit(beta, j) == 1 {
-            b = b.add(g);
-        }
-    }
-    for i in 0..BSIZE {
-        d[i] = d[i].add(&b.mul(&Scalar::new_from_bytes(&output.delta[i])));
-    }
-    Ok(d)
+    Ok(())
 }
 
 // ── 网线消息 + 内部辅助 ──────────────────────────────────────────────────
@@ -286,6 +256,21 @@ pub fn generate_gadget_vec(sid: &str) -> Vec<Scalar> {
 #[inline]
 fn extract_bit(packed: &[u8], idx: usize) -> u8 {
     (packed[idx / 8] >> (idx % 8)) & 1
+}
+
+// Public weights and validated wire cells each contain exactly 32 big-endian bytes.
+fn field_scalar(bytes: &[u8]) -> FieldScalar {
+    let encoded: &[u8; 32] = bytes.try_into().expect("fixed-width RVOLE scalar");
+    <FieldScalar as Reduce<U256>>::reduce_bytes(encoded.into())
+}
+
+fn gadget_mask(gadget: &[Scalar], beta: &[u8]) -> FieldScalar {
+    let mut sum = FieldScalar::ZERO;
+    for (i, weight) in gadget.iter().enumerate() {
+        let next = sum + field_scalar(&weight.to_bytes());
+        sum = FieldScalar::conditional_select(&sum, &next, Choice::from(extract_bit(beta, i)));
+    }
+    sum
 }
 
 /// 双下标挑战表 $\theta^{(k, \ell')}$ (`notes/06-rvole.md` "完全版" 中 Receiver
@@ -397,9 +382,62 @@ mod tests {
     }
 
     #[test]
+    fn invalid_key_cell_rejects_even_when_digest_matches() {
+        let digest = [0u8; 64];
+        assert!(verify_response(Choice::from(0), &digest, &digest).is_err());
+        assert!(verify_response(Choice::from(1), &digest, &digest).is_ok());
+    }
+
+    #[test]
     fn test_gadget_length() {
         let g = generate_gadget_vec("xx");
         assert_eq!(g.len(), L);
+    }
+
+    #[test]
+    fn mask_matches_modular_sum_for_every_byte() {
+        use curve_abstract::TrCurve;
+        use rug::Integer;
+        use svarog_secp256k1::Secp256k1;
+
+        let weights = [1, -1, 0, 9, -11, 5, 7, -3].map(Scalar::new);
+        for bits in 0u8..=255 {
+            let mut sum = Integer::from(0);
+            for (i, weight) in weights.iter().enumerate() {
+                if (bits >> i) & 1 == 1 {
+                    sum += weight.to_int();
+                }
+            }
+            let mask = crate::hash::protocol_scalar(gadget_mask(&weights, &[bits]));
+            assert_eq!(mask.to_int(), sum.modulo(Secp256k1::curve_order()));
+        }
+    }
+
+    #[test]
+    fn rvole_handles_zero_one_and_alternating_choices() {
+        use rug::Integer;
+        let sid = "rvole-choice-patterns";
+        let (sender_seed, receiver_seed) = fresh_seed_pair();
+        let gadget = generate_gadget_vec(sid);
+        let a = [Scalar::new(11), Scalar::new(19)];
+        for pattern in [0u8, 0xff, 0xaa, 0x55] {
+            let bits = vec![pattern; L_BYTES];
+            let mut mask = Integer::from(0);
+            for (j, weight) in gadget.iter().enumerate() {
+                if extract_bit(&bits, j) == 1 {
+                    mask += weight.to_int();
+                }
+            }
+            let (msg, recv) = ss_receiver(sid, &sender_seed, &bits);
+            let send = ss_sender(sid, &receiver_seed, &msg).unwrap();
+            let (out, c) = rvole_round2(sid, send, &a);
+            let d = rvole_round3(sid, &bits, recv, &out).unwrap();
+            for i in 0..BSIZE {
+                let actual = Scalar::new_from_int(c[i].to_int() + d[i].to_int());
+                let expected = Scalar::new_from_int(a[i].to_int() * &mask);
+                assert_eq!(actual, expected);
+            }
+        }
     }
 
     #[test]

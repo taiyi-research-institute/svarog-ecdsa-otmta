@@ -6,6 +6,7 @@ use blake2::{
     digest::{InvalidBufferSize, InvalidOutputSize, Update, VariableOutput},
 };
 
+#[derive(Clone)]
 pub(crate) struct FramedHash(Blake2bVar);
 
 impl FramedHash {
@@ -46,23 +47,65 @@ macro_rules! hash {
 
 /// 将随机预言机输出拒绝采样为均匀 secp256k1 标量，避免直接模约减的偏差。
 pub(crate) fn scalar(domain: &[u8], args: &[&[u8]]) -> svarog_secp256k1::Scalar {
-    use curve_abstract::{TrCurve, TrScalar};
-    use svarog_secp256k1::{Scalar, Secp256k1};
-    for counter in 0u64.. {
-        let mut h = FramedHash::new(32).unwrap();
-        h.update(domain);
-        h.update(&(args.len() as u64).to_be_bytes());
+    protocol_scalar(ScalarCandidates::new(domain, args).sample())
+}
+
+/// hash/v2 密钥派生共用同一个参数前缀；最后一个参数为大端重试计数。
+pub(crate) struct ScalarCandidates(FramedHash);
+
+impl ScalarCandidates {
+    pub(crate) fn new(domain: &[u8], args: &[&[u8]]) -> Self {
+        let mut prefix = FramedHash::new(32).unwrap();
+        prefix.update(domain);
+        prefix.update(&(args.len() as u64).to_be_bytes());
         for arg in args {
-            h.update(arg);
+            prefix.update(arg);
         }
-        h.update(&counter.to_be_bytes());
-        let mut out = [0u8; 32];
-        h.finalize_variable(&mut out).unwrap();
-        if out.as_slice() < Secp256k1::curve_order_bytes() {
-            return Scalar::new_from_bytes(&out);
-        }
+        Self(prefix)
     }
-    unreachable!("scalar rejection counter exhausted")
+
+    fn digest(&self, counter: u64) -> k256::FieldBytes {
+        let mut h = self.0.clone();
+        h.update(&counter.to_be_bytes());
+        let mut bytes = k256::FieldBytes::default();
+        h.finalize_variable(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// 公共输入或发送端可按 hash/v2 继续重试，直到首个规范标量。
+    pub(crate) fn sample(&self) -> k256::Scalar {
+        use k256::{Scalar, elliptic_curve::PrimeField};
+        for counter in 0..=u64::MAX {
+            let candidate = Scalar::from_repr(self.digest(counter));
+            if bool::from(candidate.is_some()) {
+                return candidate.unwrap_or(Scalar::ZERO);
+            }
+        }
+        unreachable!("scalar rejection counter exhausted")
+    }
+
+    /// 接收端派生已选 OT 种子时固定计算两个候选，只在整批校验时公开失败。
+    pub(crate) fn first_pair(&self) -> subtle::CtOption<k256::Scalar> {
+        first_canonical(self.digest(0), self.digest(1))
+    }
+}
+
+fn first_canonical(a: k256::FieldBytes, b: k256::FieldBytes) -> subtle::CtOption<k256::Scalar> {
+    use k256::{Scalar, elliptic_curve::PrimeField};
+    let first = Scalar::from_repr(a);
+    let second = Scalar::from_repr(b);
+    first.or_else(|| second)
+}
+
+/// Convert a field element to the project scalar using its canonical 32-byte encoding.
+pub(crate) fn protocol_scalar(value: k256::Scalar) -> svarog_secp256k1::Scalar {
+    use svarog_secp256k1_sys::CPtr;
+    let mut out = svarog_secp256k1::Scalar::default();
+    let bytes = value.to_bytes();
+    // SAFETY: Scalar's CPtr implementation explicitly exposes its writable
+    // 32-byte big-endian backing array. k256 supplies exactly 32 canonical bytes.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_c_ptr(), bytes.len()) };
+    out
 }
 
 #[cfg(test)]
@@ -119,6 +162,46 @@ mod framing_tests {
         assert_ne!(
             hash!(32; b"test", [0, 1], [2]),
             hash!(32; b"test", [0], [1, 2])
+        );
+    }
+
+    #[test]
+    fn fixed_pair_accepts_first_canonical_candidate_or_rejects_both() {
+        let invalid = [0xff; 32].into();
+        let zero = k256::Scalar::ZERO.to_bytes();
+        let one = k256::Scalar::ONE.to_bytes();
+        assert_eq!(first_canonical(zero, one).unwrap(), k256::Scalar::ZERO);
+        assert_eq!(first_canonical(invalid, one).unwrap(), k256::Scalar::ONE);
+        assert!(bool::from(first_canonical(invalid, invalid).is_none()));
+    }
+
+    #[test]
+    fn ot_seed_scalar_matches_hash_v2_encoding() {
+        use curve_abstract::TrScalar;
+        let seed: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let candidates = ScalarCandidates::new(
+            b"dsg/softspoken/expand",
+            &[
+                b"test-sid",
+                &11u64.to_be_bytes(),
+                &seed,
+                &3u64.to_be_bytes(),
+                &0u64.to_be_bytes(),
+            ],
+        );
+        let result = candidates.sample();
+        assert_eq!(candidates.first_pair().unwrap(), result);
+        assert_eq!(
+            crate::dsg::softspoken_ot::expand_seed("test-sid", 11, &seed, 3)[0],
+            result.to_bytes()[..]
+        );
+        assert_eq!(
+            protocol_scalar(result).to_bytes(),
+            [
+                0x2f, 0xf8, 0xf0, 0xa4, 0xc6, 0x81, 0xb8, 0xcc, 0xc6, 0x41, 0xbc, 0x1d, 0x40, 0x37,
+                0x05, 0x05, 0x1c, 0x9c, 0xcb, 0x7a, 0xe3, 0xd2, 0x6d, 0x71, 0x2a, 0x25, 0x1c, 0x9f,
+                0x82, 0x1f, 0xef, 0xe3
+            ]
         );
     }
 

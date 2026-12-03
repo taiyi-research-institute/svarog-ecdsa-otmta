@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod chain_code_tests;
 mod endemic_ot;
 mod helpers;
 mod softspoken_pprf;

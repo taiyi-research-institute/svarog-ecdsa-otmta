@@ -15,6 +15,7 @@ use k256::elliptic_curve::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use subtle::{Choice, ConditionallySelectable};
 use svarog_secp256k1::{Point, Scalar, Secp256k1};
 
 use crate::rng::fill_random;
@@ -30,26 +31,13 @@ pub fn round1(sid: &str, ret_msg1: &mut EndemicOTMsg1) -> EndemicOTRound1 {
     fill_random(&mut choices);
     let blind_terms: Vec<Scalar> = (0..KAPPA).map(|_| Scalar::new_rand()).collect();
 
-    for idx in 0..KAPPA {
-        let choice_bit = u16::from(extract_bit(&choices, idx));
-        let blind = &blind_terms[idx];
-
-        // $R_{1-w}$ 由 hash-to-curve 生成, 确保离散对数未知.
+    for (idx, blind) in blind_terms.iter().enumerate() {
         let mut nonce = [0u8; 32];
         fill_random(&mut nonce);
-        let Rblind = ot_point(SAMPLE_DST, sid, idx, 1 - choice_bit, &nonce);
-
-        // MR19 Fig. 8: H_w 对另一分支的点进行群哈希。
-        let hw = ot_point(MASK_DST, sid, idx, choice_bit, &Rblind.to_bytes());
-        let Rchoose = Point::new_gx(blind).sub(&hw);
-
-        if choice_bit == 0 {
-            ret_msg1.R0_list.push(Rchoose);
-            ret_msg1.R1_list.push(Rblind);
-        } else {
-            ret_msg1.R0_list.push(Rblind);
-            ret_msg1.R1_list.push(Rchoose);
-        }
+        let choice = Choice::from(extract_bit(&choices, idx));
+        let (r0, r1) = receiver_points(sid, idx, &nonce, &Point::new_gx(blind), choice);
+        ret_msg1.R0_list.push(r0);
+        ret_msg1.R1_list.push(r1);
     }
 
     EndemicOTRound1 {
@@ -57,6 +45,39 @@ pub fn round1(sid: &str, ret_msg1: &mut EndemicOTMsg1) -> EndemicOTRound1 {
         choices,
         blind_terms,
     }
+}
+
+fn select_encoding<const N: usize>(zero: &[u8], one: &[u8], choice: Choice) -> [u8; N] {
+    <[u8; N]>::conditional_select(
+        zero.try_into().expect("fixed-width OT encoding"),
+        one.try_into().expect("fixed-width OT encoding"),
+        choice,
+    )
+}
+
+fn receiver_points(
+    sid: &str,
+    idx: usize,
+    nonce: &[u8; 32],
+    base: &Point,
+    choice: Choice,
+) -> (Point, Point) {
+    // MR19 Fig. 8 uses the other branch's point for the mask. Evaluate both
+    // possibilities before selecting the two public encodings for Msg1.
+    let sample0 = ot_point(SAMPLE_DST, sid, idx, 0, nonce).to_bytes();
+    let sample1 = ot_point(SAMPLE_DST, sid, idx, 1, nonce).to_bytes();
+    let masked0 = base
+        .sub(&ot_point(MASK_DST, sid, idx, 0, &sample1))
+        .to_bytes();
+    let masked1 = base
+        .sub(&ot_point(MASK_DST, sid, idx, 1, &sample0))
+        .to_bytes();
+    let r0 = select_encoding::<33>(&masked0, &sample0, choice);
+    let r1 = select_encoding::<33>(&sample1, &masked1, choice);
+    (
+        Point::new_from_bytes(&r0).expect("valid public OT point"),
+        Point::new_from_bytes(&r1).expect("valid public OT point"),
+    )
 }
 
 // ════════════════════════════════════════════════
@@ -146,21 +167,19 @@ pub fn round3(state: EndemicOTRound1, msg2: &EndemicOTMsg2) -> Resultat<EndemicO
 
     let mut otp_dec_keys = Vec::with_capacity(KAPPA);
     for idx in 0..KAPPA {
-        let w = extract_bit(&state.choices, idx);
-        let m_a_w = if w == 0 {
-            &msg2.ma0_list[idx]
-        } else {
-            &msg2.ma1_list[idx]
+        let choice = Choice::from(extract_bit(&state.choices, idx));
+        let derive = |point: &Point| {
+            hash!(
+                KAPPA_BYTES;
+                b"endemic-ot-seed",
+                state.sid.as_bytes(),
+                endemic_ot_idx(idx).to_be_bytes(),
+                point.mul_x(&state.blind_terms[idx]).to_bytes()
+            )
         };
-
-        let shared = m_a_w.mul_x(&state.blind_terms[idx]);
-        otp_dec_keys.push(hash!(
-            KAPPA_BYTES;
-            b"endemic-ot-seed",
-            state.sid.as_bytes(),
-            endemic_ot_idx(idx).to_be_bytes(),
-            shared.to_bytes()
-        )); // 公式 (rhow)
+        let rho0 = derive(&msg2.ma0_list[idx]);
+        let rho1 = derive(&msg2.ma1_list[idx]);
+        otp_dec_keys.push(select_encoding::<KAPPA_BYTES>(&rho0, &rho1, choice).to_vec());
     }
 
     Ok(EndemicOTReceiverOutput {
@@ -259,6 +278,33 @@ fn hash_to_curve(fields: &[&[u8]], dst: &[u8]) -> Point {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receiver_points_match_both_wire_branches() {
+        let sid = "receiver-points";
+        let idx = 23;
+        let nonce = [42; 32];
+        let base = Secp256k1::generator();
+        for w in [0u8, 1] {
+            let sample = ot_point(SAMPLE_DST, sid, idx, u16::from(1 - w), &nonce);
+            let masked = base.sub(&ot_point(
+                MASK_DST,
+                sid,
+                idx,
+                u16::from(w),
+                &sample.to_bytes(),
+            ));
+            let expected = if w == 0 {
+                (masked, sample)
+            } else {
+                (sample, masked)
+            };
+            assert_eq!(
+                receiver_points(sid, idx, &nonce, base, Choice::from(w)),
+                expected
+            );
+        }
+    }
 
     /// 正确性测试: Receiver 的 $\rho_w$ 必须等于 Sender 的 $\rho_w$.
     #[test]

@@ -11,6 +11,7 @@ use crate::hash::FramedHash;
 
 use erreur::*;
 use serde::{Deserialize, Serialize};
+use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 
 use super::endemic_ot::{EndemicOTReceiverOutput, EndemicOTSenderKeys};
 
@@ -80,93 +81,84 @@ pub fn pprf_eval_and_verify(
     receiver_seed: &mut PPRFReceiverOTSeed,
 ) -> Resultat<()> {
     pprf_output.validate_shape()?;
-    for j in 0..NUM_TREES {
-        let pprf_j = &pprf_output.trees[j];
+    let mut valid = Choice::from(1);
+    let mut choices = Vec::with_capacity(NUM_TREES);
+    let mut keys = Vec::with_capacity(NUM_TREES);
+    for (j, tree) in pprf_output.trees.iter().enumerate() {
+        let base = j * SOFT_SPOKEN_K;
+        let first_bit = extract_bit(&receiver_base.choice_bits, base);
+        let mut nodes = vec![vec![0u8; LAMBDA_C_BYTES]; 2];
+        for (index, node) in nodes.iter_mut().enumerate() {
+            let known = first_bit.ct_eq(&(index as u8));
+            for (out, seed) in node.iter_mut().zip(&receiver_base.otp_dec_keys[base]) {
+                out.conditional_assign(seed, known);
+            }
+        }
+        let mut hole = first_bit ^ 1;
 
-        let beta_0 = extract_bit(&receiver_base.choice_bits, j * SOFT_SPOKEN_K) as usize;
-        let mut Trecv: Vec<Vec<u8>> = vec![vec![0u8; LAMBDA_C_BYTES]; SOFT_SPOKEN_Q];
-        Trecv[beta_0] = receiver_base.otp_dec_keys[j * SOFT_SPOKEN_K].clone();
-
-        let mut yi: usize = beta_0 ^ 1;
-
-        for i in 1..SOFT_SPOKEN_K {
-            let mut Tnext: Vec<Vec<u8>> = vec![vec![0u8; LAMBDA_C_BYTES]; SOFT_SPOKEN_Q];
-
-            // 公式 (copy)
-            for y in 0..(1usize << i) {
-                if y == yi {
-                    continue;
-                }
-                let (left, right) = prg_expand(sid, j, i, y, &Trecv[y]);
-                Tnext[2 * y] = left;
-                Tnext[2 * y + 1] = right;
+        for level in 1..SOFT_SPOKEN_K {
+            let bit = extract_bit(&receiver_base.choice_bits, base + level);
+            let right_side = Choice::from(bit);
+            let mut recovered = [0u8; LAMBDA_C_BYTES];
+            for (b, out) in recovered.iter_mut().enumerate() {
+                let correction = u8::conditional_select(
+                    &tree.t_left[level - 1][b],
+                    &tree.t_right[level - 1][b],
+                    right_side,
+                );
+                *out = correction ^ receiver_base.otp_dec_keys[base + level][b];
             }
 
-            // 公式 (infer) 里的 rho 项
-            let beta_i = extract_bit(&receiver_base.choice_bits, j * SOFT_SPOKEN_K + i) as usize;
-            let rho_beta_i = &receiver_base.otp_dec_keys[j * SOFT_SPOKEN_K + i];
-
-            // 公式 (infer) 里的 t 项
-            let t_side = match beta_i {
-                0 => &pprf_j.t_left[i - 1],
-                _ => &pprf_j.t_right[i - 1],
-            };
-
-            // 完成公式 (infer)
-            let mut x = vec![0u8; LAMBDA_C_BYTES];
-            for b in 0..LAMBDA_C_BYTES {
-                x[b] = t_side[b] ^ rho_beta_i[b];
-            }
-            for y in 0..(1usize << i) {
-                if y == yi {
-                    continue;
-                }
+            // Expand every parent. The dummy expansion under the hole contributes zero.
+            let parents = 1 << level;
+            let mut children = Vec::with_capacity(2 * parents);
+            for (y, parent) in nodes.iter().enumerate() {
+                let known = !(y as u8).ct_eq(&hole);
+                let (mut left, mut right) = prg_expand(sid, j, level, y, parent);
                 for b in 0..LAMBDA_C_BYTES {
-                    x[b] ^= /* 公式 (infer) 里的大异或项 */ Tnext[2 * y + beta_i][b];
+                    left[b] = u8::conditional_select(&0, &left[b], known);
+                    right[b] = u8::conditional_select(&0, &right[b], known);
+                    recovered[b] ^= u8::conditional_select(&left[b], &right[b], right_side);
                 }
+                children.push(left);
+                children.push(right);
             }
 
-            // 公式 (cursor). 以下表达式的顺序不能变!
-            Tnext[2 * yi + beta_i] = x;
-            Trecv = Tnext;
-            yi = 2 * yi + (1 - beta_i);
-        }
-
-        // Receiver 进行 VerifyPPRF
-        {
-            let mut s_tilda_star: Vec<Vec<u8>> = (0..SOFT_SPOKEN_Q)
-                .map(|_| vec![0u8; LAMBDA_C_BYTES * 2])
-                .collect();
-
-            // 公式 (infer-sy) 第一项
-            let mut missing = pprf_j.tilde_t.clone();
-
-            for z in 0..SOFT_SPOKEN_Q {
-                if z == yi {
-                    continue;
-                }
-
-                // 公式 (infer-sz) 第二项, 即大异或项
-                s_tilda_star[z] = leaf_proof(sid, j, z, &Trecv[z]);
-                for b in 0..(LAMBDA_C_BYTES * 2) {
-                    missing[b] ^= s_tilda_star[z][b];
+            // Restore one child of the missing parent; its sibling is the next hole.
+            let restored = 2 * hole + bit;
+            for (z, child) in children.iter_mut().enumerate() {
+                let restore = (z as u8).ct_eq(&restored);
+                for (out, value) in child.iter_mut().zip(&recovered) {
+                    out.conditional_assign(value, restore);
                 }
             }
-            s_tilda_star[yi] = missing;
-
-            // 公式 (infer-s)
-            let digest = aggregate_proof(sid, j, &s_tilda_star);
-
-            assert_throw!(
-                digest == pprf_j.tilde_s,
-                "InvalidPPRFProof",
-                format!("PPRF proof mismatch at tree j={}", j)
-            );
+            nodes = children;
+            hole = restored ^ 1;
         }
 
-        receiver_seed.random_choices[j] = yi as u8;
-        receiver_seed.otp_dec_keys[j] = Trecv;
+        let mut missing_tag = tree.tilde_t.clone();
+        let mut tags = Vec::with_capacity(SOFT_SPOKEN_Q);
+        for (z, leaf) in nodes.iter().enumerate() {
+            let known = !(z as u8).ct_eq(&hole);
+            let tag = leaf_proof(sid, j, z, leaf);
+            for (out, value) in missing_tag.iter_mut().zip(&tag) {
+                *out ^= u8::conditional_select(&0, value, known);
+            }
+            tags.push(tag);
+        }
+        for (z, tag) in tags.iter_mut().enumerate() {
+            let is_hole = (z as u8).ct_eq(&hole);
+            for (out, missing) in tag.iter_mut().zip(&missing_tag) {
+                out.conditional_assign(missing, is_hole);
+            }
+        }
+        valid &= aggregate_proof(sid, j, &tags).ct_eq(&tree.tilde_s);
+        choices.push(hole);
+        keys.push(nodes);
     }
+    assert_throw!(bool::from(valid), "InvalidPPRFProof", "PPRF proof mismatch");
+    receiver_seed.random_choices = choices;
+    receiver_seed.otp_dec_keys = keys;
     Ok(())
 }
 
@@ -396,6 +388,49 @@ mod tests {
     }
 
     #[test]
+    fn reconstructs_every_puncture_position() {
+        let sid = "pprf-all-positions";
+        let mut sender_base = EndemicOTSenderKeys::default();
+        let mut receiver_base = EndemicOTReceiverOutput {
+            choice_bits: vec![0; LAMBDA_C_BYTES],
+            otp_dec_keys: Vec::with_capacity(LAMBDA_C),
+        };
+        for idx in 0..LAMBDA_C {
+            let tree = idx / SOFT_SPOKEN_K;
+            let level = idx % SOFT_SPOKEN_K;
+            let hole = tree % SOFT_SPOKEN_Q;
+            // Follow the complement of the desired hole, most significant bit first.
+            let bit = 1 ^ ((hole >> (SOFT_SPOKEN_K - 1 - level)) & 1) as u8;
+            receiver_base.choice_bits[idx / 8] |= bit << (idx % 8);
+            let left = vec![idx as u8; LAMBDA_C_BYTES];
+            let right = vec![!idx as u8; LAMBDA_C_BYTES];
+            receiver_base.otp_dec_keys.push(if bit == 0 {
+                left.clone()
+            } else {
+                right.clone()
+            });
+            sender_base.rho_0_list.push(left);
+            sender_base.rho_1_list.push(right);
+        }
+        let mut sender_seed = PPRFSenderOTSeed::default();
+        let mut message = PPRFOutput::default();
+        pprf_build_and_prove(sid, &sender_base, &mut sender_seed, &mut message);
+        let mut receiver_seed = PPRFReceiverOTSeed::default();
+        pprf_eval_and_verify(sid, &receiver_base, &message, &mut receiver_seed).unwrap();
+        for tree in 0..NUM_TREES {
+            let hole = tree % SOFT_SPOKEN_Q;
+            assert_eq!(receiver_seed.random_choices[tree] as usize, hole);
+            for (z, leaf) in receiver_seed.otp_dec_keys[tree].iter().enumerate() {
+                if z == hole {
+                    assert_eq!(leaf, &[0u8; LAMBDA_C_BYTES]);
+                } else {
+                    assert_eq!(leaf, &sender_seed.otp_enc_keys[tree][z]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn malformed_shapes_are_rejected_before_seed_writes() {
         // Check both length boundaries independently for each variable-length field.
         fn check_sizes<T: Default>(
@@ -438,9 +473,13 @@ mod tests {
     fn well_shaped_message_still_requires_a_valid_proof() {
         let sid = "test-pprf-proof";
         let (base, _, mut message) = honest_setup(sid);
-        message.trees[0].tilde_s[0] ^= 1;
+        message.trees[NUM_TREES - 1].tilde_s[0] ^= 1;
         let mut output = PPRFReceiverOTSeed::default();
+        output.random_choices.fill(u8::MAX);
+        let before = output.clone();
         let error = pprf_eval_and_verify(sid, &base, &message, &mut output).unwrap_err();
         assert_eq!(error.get_name(), "InvalidPPRFProof");
+        assert_eq!(output.random_choices, before.random_choices);
+        assert_eq!(output.otp_dec_keys, before.otp_dec_keys);
     }
 }

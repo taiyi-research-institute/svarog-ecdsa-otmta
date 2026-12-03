@@ -2,9 +2,9 @@
 //! (1) Recevier 发送 $u$ 向量和 Fiat-Shamir 证明;
 //!
 
-use curve_abstract::TrScalar;
 use erreur::*;
 use serde::{Deserialize, Serialize};
+use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 
 use super::super::dkg::{PPRFReceiverOTSeed, PPRFSenderOTSeed};
 use super::gf2pow128::mult_gf2pow128;
@@ -135,24 +135,20 @@ pub fn ss_sender(
         "invalid SoftSpoken message dimensions"
     );
     // 公式 (wmat) 中的 $r_{i,x}$, 即 PPRF/GGM 树的叶子节点的哈希.
-    let mut leaves: Vec<Vec<Vec<u8>>> = (0..SOFT_SPOKEN_Q)
-        .map(|_| {
+    let leaves: Vec<Vec<Vec<u8>>> = (0..SOFT_SPOKEN_Q)
+        .map(|j| {
             (0..LAMBDA_C_DIV_SOFT_SPOKEN_K)
-                .map(|_| vec![0u8; L_PRIME_BYTES])
+                .map(|i| {
+                    let known = !(j as u8).ct_eq(&receiver_seed.random_choices[i]);
+                    let mut leaf = prg_expand(sid, &receiver_seed.otp_dec_keys[i][j]);
+                    for byte in &mut leaf {
+                        *byte = u8::conditional_select(&0, byte, known);
+                    }
+                    leaf
+                })
                 .collect()
         })
         .collect();
-    for i in 0..LAMBDA_C_DIV_SOFT_SPOKEN_K {
-        let chosen = receiver_seed.random_choices[i] as usize;
-        for j in 0..SOFT_SPOKEN_Q {
-            if j == chosen {
-                // 打孔叶子的哈希设为 0.
-            } else {
-                leaves[j][i] = prg_expand(sid, &receiver_seed.otp_dec_keys[i][j]);
-            }
-        }
-    }
-
     let mut w_matrix: Vec<Vec<u8>> = (0..LAMBDA_C).map(|_| vec![0u8; L_PRIME_BYTES]).collect();
     for i in 0..LAMBDA_C_DIV_SOFT_SPOKEN_K {
         let delta = receiver_seed.random_choices[i];
@@ -195,6 +191,7 @@ pub fn ss_sender(
     const FROM: usize = SOFT_SPOKEN_M * S_BYTES;
     const TO: usize = (SOFT_SPOKEN_M + 1) * S_BYTES;
 
+    let mut valid = Choice::from(1);
     for i in 0..LAMBDA_C {
         let mut q_row = [0u8; S_BYTES];
 
@@ -220,12 +217,13 @@ pub fn ss_sender(
             // 公式 (verify) 等号右边.
             expected[k] = msg1.t[i][k] ^ (mask & msg1.beta_tilde[k]);
         }
-        assert_throw!(
-            q_row == expected,
-            "AbortProtocolAndBanReceiver",
-            format!("dsg/softspoken: KOS check failed at row {}", i)
-        );
+        valid &= q_row.ct_eq(&expected);
     }
+    assert_throw!(
+        bool::from(valid),
+        "AbortProtocolAndBanReceiver",
+        "dsg/softspoken: KOS check failed"
+    );
 
     let mut zeta = transpose_bool_matrix(&w_matrix);
     let mut output = SSSenderKeys::default();
@@ -251,19 +249,31 @@ pub fn ss_sender(
 pub fn expand_seed(sid: &str, j: usize, seed: &[u8], width: usize) -> Vec<Vec<u8>> {
     (0..width)
         .map(|k| {
-            crate::hash::scalar(
-                b"dsg/softspoken/expand",
-                &[
-                    sid.as_bytes(),
-                    &(j as u64).to_be_bytes(),
-                    seed,
-                    &(width as u64).to_be_bytes(),
-                    &(k as u64).to_be_bytes(),
-                ],
-            )
-            .to_bytes()
+            seed_cell(sid, j, seed, width, k)
+                .sample()
+                .to_bytes()
+                .to_vec()
         })
         .collect()
+}
+
+pub(super) fn seed_cell(
+    sid: &str,
+    j: usize,
+    seed: &[u8],
+    width: usize,
+    k: usize,
+) -> crate::hash::ScalarCandidates {
+    crate::hash::ScalarCandidates::new(
+        b"dsg/softspoken/expand",
+        &[
+            sid.as_bytes(),
+            &(j as u64).to_be_bytes(),
+            seed,
+            &(width as u64).to_be_bytes(),
+            &(k as u64).to_be_bytes(),
+        ],
+    )
 }
 
 // ── 协议消息和密钥类型 ──────────────────────────────────────────────────
@@ -355,7 +365,7 @@ fn extract_bit(packed: &[u8], idx: usize) -> u8 {
 
 #[inline]
 fn bit_to_mask(bit: u8) -> u8 {
-    -((bit & 1) as i8) as u8
+    u8::conditional_select(&0, &u8::MAX, Choice::from(bit & 1))
 }
 
 /// PRG: 32-byte seed -> `n` bytes (chained Blake2b ≤64-byte blocks with counter).
@@ -443,9 +453,8 @@ mod tests {
                 sender.otp_enc_keys[i][j] = buf.clone();
                 receiver.otp_dec_keys[i][j] = buf;
             }
-            let mut byte = [0u8; 1];
-            rng.fill_bytes(&mut byte);
-            let chosen = (byte[0] as usize) % SOFT_SPOKEN_Q;
+            // Exercise every puncture position in each correctness run.
+            let chosen = i % SOFT_SPOKEN_Q;
             receiver.random_choices[i] = chosen as u8;
             // Erase the chosen leaf from the receiver side.
             receiver.otp_dec_keys[i][chosen] = vec![0u8; LAMBDA_C_BYTES];
@@ -473,6 +482,13 @@ mod tests {
             };
             assert_eq!(recv, send, "row {} bit={}", i, bit);
         }
+
+        let mut invalid = round1;
+        invalid.t[LAMBDA_C - 1][0] ^= 1;
+        let error = ss_sender(sid, &receiver_seed, &invalid)
+            .err()
+            .expect("the final KOS row must be verified");
+        assert_eq!(error.get_name(), "AbortProtocolAndBanReceiver");
     }
 }
 

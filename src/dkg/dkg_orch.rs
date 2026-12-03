@@ -36,13 +36,14 @@ pub(crate) enum KeygenMode {
     Reshare { expected_public_key: Point },
 }
 
-/// 每个成员确认自己实际收到的第一轮承诺表；收齐相同摘要后才能揭示份额。
+/// 全员确认相同的有效链码和第一轮承诺表后，再揭示份额。
 async fn confirm_keygen_commitments(
     ch: &mut impl TrMessenger,
     sid: &str,
     me: usize,
     threshold: usize,
     mode: &KeygenMode,
+    chain_code: &[u8; 32],
     commitments: &BTreeMap<usize, [u8; 32]>,
 ) -> Resultat<()> {
     let mut hash = FramedHash::new(32).unwrap();
@@ -53,6 +54,7 @@ async fn confirm_keygen_commitments(
     });
     hash.update(sid.as_bytes());
     hash.update(&(threshold as u64).to_be_bytes());
+    hash.update(chain_code);
     hash.update(&(commitments.len() as u64).to_be_bytes());
     for (&player, commitment) in commitments {
         hash.update(&(player as u64).to_be_bytes());
@@ -81,7 +83,7 @@ async fn confirm_keygen_commitments(
         assert_throw!(
             received == confirmation,
             "InconsistentKeygenCommitments",
-            format!("keygen: player {player} did not confirm the local commitment list")
+            format!("keygen: player {player} disagrees on the commitment view or chain code")
         );
     }
     Ok(())
@@ -176,7 +178,7 @@ pub(crate) async fn keygen_inner(
     ch.exchange()
         .await
         .catch("FailedToExchangeMpcMessages", "At keygen Round 1")?;
-    confirm_keygen_commitments(&mut ch, &sid, i, th, &mode, &our_com0).await?;
+    confirm_keygen_commitments(&mut ch, &sid, i, th, &mode, &chain_code, &our_com0).await?;
 
     // [Round 2] DLog 证明: 自己知晓多项式的每个系数.
     let my_dlog_proofs = dlog_prove_batch(&sid, i, &polycoeff_i, &my_polycom);
@@ -692,8 +694,16 @@ mod keygen_tests {
             let commitments = BTreeMap::from([(1, [0x11; 32]), (2, [0x22; 32]), (3, third)]);
             let mut ch = ToyMessenger::new(db.clone());
             handles.push(tokio::spawn(async move {
-                confirm_keygen_commitments(&mut ch, sid, me, 2, &KeygenMode::Fresh, &commitments)
-                    .await
+                confirm_keygen_commitments(
+                    &mut ch,
+                    sid,
+                    me,
+                    2,
+                    &KeygenMode::Fresh,
+                    &[0; 32],
+                    &commitments,
+                )
+                .await
             }));
         }
         for handle in handles {
@@ -722,6 +732,7 @@ mod keygen_tests {
                     me,
                     2,
                     &KeygenMode::Fresh,
+                    &[0; 32],
                     commitments,
                 )
                 .await
