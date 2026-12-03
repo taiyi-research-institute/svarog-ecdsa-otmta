@@ -9,9 +9,9 @@
 
 use curve_abstract::{TrCurve, TrPoint, TrScalar};
 use erreur::*;
-use k256::elliptic_curve::{
-    hash2curve::{ExpandMsgXmd, GroupDigest},
-    sec1::ToEncodedPoint,
+use k256::{
+    elliptic_curve::sec1::ToSec1Point,
+    hash2curve::{ExpandMsgXmd, hash_from_bytes},
 };
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -262,9 +262,9 @@ fn ot_point(dst: &[u8], sid: &str, idx: usize, branch: u16, value: &[u8]) -> Poi
 }
 
 fn hash_to_curve(fields: &[&[u8]], dst: &[u8]) -> Point {
-    let group_point = k256::Secp256k1::hash_from_bytes::<ExpandMsgXmd<Sha256>>(fields, &[dst])
+    let group_point = hash_from_bytes::<k256::Secp256k1, ExpandMsgXmd<Sha256>>(fields, &[dst])
         .expect("RFC 9380 suite has fixed output length and nonempty DST");
-    let encoded = group_point.to_affine().to_encoded_point(true);
+    let encoded = group_point.to_affine().to_sec1_point(true);
     if encoded.is_identity() {
         return *Secp256k1::identity();
     }

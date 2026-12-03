@@ -200,7 +200,7 @@ async fn batch20_decode_memory() {
         for (digest, output) in hashes.iter().zip(signatures) {
             let compact = [output.r.to_bytes(), output.s.to_bytes()].concat();
             let signature = Signature::from_slice(&compact).unwrap();
-            let normalized = signature.normalize_s().unwrap_or(signature);
+            let normalized = signature.normalize_s();
             verifier.verify_prehash(digest, &normalized).unwrap();
             compact_batch.push((compact, output.v));
         }

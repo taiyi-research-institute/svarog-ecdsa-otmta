@@ -9,8 +9,9 @@
 use erreur::*;
 use serde::{Deserialize, Serialize};
 
+use crypto_bigint::U256;
 use curve_abstract::TrScalar;
-use k256::{Scalar as FieldScalar, U256, elliptic_curve::ops::Reduce};
+use k256::{Scalar as FieldScalar, elliptic_curve::ops::Reduce};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use svarog_secp256k1::Scalar;
 
@@ -261,7 +262,7 @@ fn extract_bit(packed: &[u8], idx: usize) -> u8 {
 // Public weights and validated wire cells each contain exactly 32 big-endian bytes.
 fn field_scalar(bytes: &[u8]) -> FieldScalar {
     let encoded: &[u8; 32] = bytes.try_into().expect("fixed-width RVOLE scalar");
-    <FieldScalar as Reduce<U256>>::reduce_bytes(encoded.into())
+    FieldScalar::reduce(&U256::from_be_slice(encoded))
 }
 
 fn gadget_mask(gadget: &[Scalar], beta: &[u8]) -> FieldScalar {

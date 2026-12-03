@@ -2,32 +2,52 @@
 //! 每次 update 是一个完整参数；列表须先写元素个数，嵌套列表逐层写长度。
 
 use blake2::{
-    Blake2bVar,
-    digest::{InvalidBufferSize, InvalidOutputSize, Update, VariableOutput},
+    Blake2bVarCore,
+    digest::{
+        InvalidOutputSize, Output,
+        block_api::{Buffer, UpdateCore, VariableOutputCore},
+    },
 };
 
 #[derive(Clone)]
-pub(crate) struct FramedHash(Blake2bVar);
+pub(crate) struct FramedHash {
+    core: Blake2bVarCore,
+    buffer: Buffer<Blake2bVarCore>,
+    output_len: usize,
+}
 
 impl FramedHash {
     pub(crate) fn new(size: usize) -> Result<Self, InvalidOutputSize> {
-        let mut h = Self(Blake2bVar::new(size)?);
+        let mut h = Self {
+            core: Blake2bVarCore::new(size)?,
+            buffer: Default::default(),
+            output_len: size,
+        };
         h.update(b"svarog-ecdsa-otmta/hash/v2");
         h.update(&(size as u64).to_be_bytes());
         Ok(h)
     }
 
     pub(crate) fn update(&mut self, bytes: &[u8]) {
-        self.0.update(
-            &u64::try_from(bytes.len())
-                .expect("argument too large")
-                .to_be_bytes(),
-        );
-        self.0.update(bytes);
+        let length = u64::try_from(bytes.len())
+            .expect("argument too large")
+            .to_be_bytes();
+        for input in [&length[..], bytes] {
+            self.buffer
+                .digest_blocks(input, |blocks| self.core.update_blocks(blocks));
+        }
     }
 
-    pub(crate) fn finalize_variable(self, out: &mut [u8]) -> Result<(), InvalidBufferSize> {
-        self.0.finalize_variable(out)
+    pub(crate) fn finalize_variable(mut self, out: &mut [u8]) -> Result<(), InvalidOutputSize> {
+        if out.len() != self.output_len {
+            return Err(InvalidOutputSize);
+        }
+        // BLAKE2b encodes the requested length in its initial state, and emits the leftmost bytes.
+        let mut full = Output::<Blake2bVarCore>::default();
+        self.core
+            .finalize_variable_core(&mut self.buffer, &mut full);
+        out.copy_from_slice(&full[..self.output_len]);
+        Ok(())
     }
 }
 
@@ -99,13 +119,8 @@ fn first_canonical(a: k256::FieldBytes, b: k256::FieldBytes) -> subtle::CtOption
 
 /// Convert a field element to the project scalar using its canonical 32-byte encoding.
 pub(crate) fn protocol_scalar(value: k256::Scalar) -> svarog_secp256k1::Scalar {
-    use svarog_secp256k1_sys::CPtr;
-    let mut out = svarog_secp256k1::Scalar::default();
-    let bytes = value.to_bytes();
-    // SAFETY: Scalar's CPtr implementation explicitly exposes its writable
-    // 32-byte big-endian backing array. k256 supplies exactly 32 canonical bytes.
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_c_ptr(), bytes.len()) };
-    out
+    use curve_abstract::TrScalar;
+    svarog_secp256k1::Scalar::new_from_bytes(&value.to_bytes())
 }
 
 #[cfg(test)]
@@ -207,7 +222,8 @@ mod framing_tests {
 
     #[test]
     fn encoding_matches_explicit_length_prefixes() {
-        let mut raw = Blake2bVar::new(32).unwrap();
+        use blake2::{Blake2b256, Digest};
+        let mut raw = Blake2b256::new();
         for field in [
             b"svarog-ecdsa-otmta/hash/v2".as_slice(),
             &32u64.to_be_bytes(),
@@ -215,11 +231,28 @@ mod framing_tests {
             b"a",
             b"bc",
         ] {
-            raw.update(&(field.len() as u64).to_be_bytes());
+            raw.update((field.len() as u64).to_be_bytes());
             raw.update(field);
         }
-        let mut expected = [0; 32];
-        raw.finalize_variable(&mut expected).unwrap();
-        assert_eq!(hash!(32; b"tag", b"a", b"bc"), expected);
+        assert_eq!(hash!(32; b"tag", b"a", b"bc"), raw.finalize().as_slice());
+    }
+
+    #[test]
+    fn variable_output_matches_hash_v2_across_blake2b_blocks() {
+        use sha2::{Digest, Sha256};
+        let payload: Vec<u8> = (0..=255).collect();
+        let mut checksum = Sha256::new();
+        for len in 1..=64 {
+            checksum.update(hash!(len; b"test/hash-v2", &payload));
+        }
+        // SHA-256 of the 64 framed digests, independently generated with Python hashlib.blake2b.
+        assert_eq!(
+            checksum.finalize().as_slice(),
+            &[
+                0x62, 0xc6, 0x7d, 0x8b, 0x34, 0xa6, 0x48, 0x75, 0x80, 0x57, 0x8d, 0x4d, 0xb0, 0xa4,
+                0xe6, 0x2a, 0x3d, 0xb2, 0x73, 0x47, 0xe3, 0x4d, 0x78, 0x08, 0x61, 0x47, 0x77, 0x24,
+                0x2d, 0xed, 0x7a, 0x2a,
+            ]
+        );
     }
 }

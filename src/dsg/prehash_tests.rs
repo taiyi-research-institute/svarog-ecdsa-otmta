@@ -4,7 +4,7 @@ use curve_abstract::{TrPoint, TrScalar};
 use dashmap::DashMap;
 use k256::{
     ecdsa::{Signature, VerifyingKey, signature::hazmat::PrehashVerifier},
-    elliptic_curve::{Curve, bigint::Encoding},
+    elliptic_curve::Curve,
 };
 use svarog_secp256k1::Scalar;
 use tokio::task::JoinSet;
@@ -15,13 +15,13 @@ fn verify_prehash(key: &VerifyingKey, prehash: &[u8; 32], signature: &EcdsaSigna
     let compact = [signature.r.to_bytes(), signature.s.to_bytes()].concat();
     let signature = Signature::from_slice(&compact).unwrap();
     // k256 requires low S. Normalize only the independent verifier's copy.
-    let signature = signature.normalize_s().unwrap_or(signature);
+    let signature = signature.normalize_s();
     key.verify_prehash(prehash, &signature).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn single_and_batch_signatures_verify_over_the_original_prehash() {
-    let order = k256::Secp256k1::ORDER.to_be_bytes();
+    let order: [u8; 32] = k256::Secp256k1::ORDER.to_be_bytes().into();
     let mut above_order = order;
     above_order[31] += 1;
     let batch_prehashes = [above_order, [0x42; 32]];

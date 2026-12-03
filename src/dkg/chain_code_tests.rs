@@ -3,7 +3,7 @@ use crate::toy_messenger::ToyMessenger;
 use curve_abstract::{TrPoint, TrScalar};
 use dashmap::DashMap;
 use erreur::Resultat;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use rug::{Integer, integer::Order};
 use sha2::Sha512;
 use std::{collections::HashSet, sync::Arc, sync::atomic::Ordering, time::Duration};
