@@ -1,6 +1,6 @@
 [package]
 name = "svarog-ecdsa-otmta"
-version = "0.4.7"
+version = "0.4.8"
 edition = "2024"
 description = "DKLS23 threshold ECDSA with fresh oblivious transfer setup at signing time."
 repository = "https://github.com/taiyi-research-institute/svarog-ecdsa-otmta"
@@ -25,7 +25,7 @@ subtle = { version = "2.6.1", features = ["const-generics"] }
 
 curve-abstract = "0.1.1"
 svarog-lagrange = "0.1.1"
-svarog-secp256k1 = "0.1.2"
+svarog-secp256k1 = "0.1.3"
 
 [dev-dependencies]
 dashmap = "6.2.1"
